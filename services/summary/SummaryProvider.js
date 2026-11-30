@@ -7,7 +7,7 @@ class SummaryProvider {
     /**
      * Genera un resumen a partir de un arreglo de mensajes.
      * @param {Array<{sender: string, content: string}>} messages - Lista de mensajes normalizados
-     * @returns {Promise<{topic: string, participants: string[], pendingTasks: string, detectedDates: string, rawSummary: string}>}
+     * @returns {Promise<{topic: string, participants: string[], pendingTasks: string, detectedDates: string, stoppers: string[]}>}
      */
     async generateSummary(messages) {
         throw new Error("El método generateSummary(messages) debe ser implementado por el proveedor.");

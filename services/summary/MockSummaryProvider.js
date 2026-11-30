@@ -9,24 +9,19 @@ class MockSummaryProvider extends SummaryProvider {
      * @param {Array<{sender: string, content: string}>} messages
      */
     async generateSummary(messages) {
-        // Simular una ligera latencia de red/procesamiento como si fuera una IA real
-        await new Promise(resolve => setTimeout(resolve, 600));
-
         if (!Array.isArray(messages) || messages.length === 0) {
             return {
                 topic: "Sin mensajes suficientes",
                 participants: [],
                 pendingTasks: "No se identificaron tareas pendientes.",
                 detectedDates: "No especificada",
-                rawSummary: "Tema principal: Sin mensajes suficientes.\nParticipantes: Ninguno.\nPendientes: Ninguno.\nFecha detectada: No especificada."
+                stoppers: []
             };
         }
 
         // Extraer participantes únicos
         const rawSenders = messages.map(m => m.sender).filter(Boolean);
         const uniqueSenders = [...new Set(rawSenders)];
-        const participantsStr = uniqueSenders.length > 0 ? uniqueSenders.join(', ') : 'Participantes no identificados';
-
         // Detección contextual simulada basada en palabras clave
         const allContent = messages.map(m => m.content || '').join(' ').toLowerCase();
 
@@ -49,23 +44,12 @@ class MockSummaryProvider extends SummaryProvider {
             date = 'No especificada';
         }
 
-        const stoppers = [];
-
-        const rawSummary = [
-            `Tema principal: ${topic}.`,
-            `Participantes: ${participantsStr}.`,
-            `Pendientes: ${pending}.`,
-            `Fecha detectada: ${date}.`,
-            `\nStoppers:\nHurra, no hay Stoppers. Por ahora`
-        ].join('\n');
-
         return {
             topic,
             participants: uniqueSenders,
             pendingTasks: pending,
             detectedDates: date,
-            stoppers,
-            rawSummary
+            stoppers: []
         };
     }
 }
