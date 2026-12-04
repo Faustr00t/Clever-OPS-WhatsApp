@@ -9,12 +9,33 @@ const path = require('path');
 const os = require('os');
 const { execFileSync } = require('child_process');
 const { summaryService } = require('./services/summary');
+const { GroupMonitorService } = require('./services/dashboard/GroupMonitorService');
 
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, { maxHttpBufferSize: 12 * 1024 * 1024 });
 
 const PORT = process.env.PORT || 3000;
+const HOST = process.env.HOST || '127.0.0.1';
+const APP_TOKEN = process.env.APP_TOKEN;
+if (!['localhost', '127.0.0.1', '::1'].includes(HOST) && !APP_TOKEN) {
+    throw new Error('APP_TOKEN es obligatorio cuando HOST expone la app fuera de localhost');
+}
+const summaryRequests = new Map();
+function allowSummary(key) {
+    const now = Date.now();
+    for (const [client, limit] of summaryRequests) if (now - limit.start >= 60000) summaryRequests.delete(client);
+    const limit = summaryRequests.get(key);
+    if (!limit || now - limit.start >= 60000) {
+        summaryRequests.set(key, { start: now, count: 1 });
+        return true;
+    }
+    if (limit.count >= 5) return false;
+    limit.count++;
+    return true;
+}
+const isAuthorized = (token) => !APP_TOKEN || token === APP_TOKEN;
+io.use((socket, next) => isAuthorized(socket.handshake.auth?.token) ? next() : next(new Error('unauthorized')));
 // shortcut: archivos de hasta 8 MB; para archivos mayores, migrar a carga HTTP por streaming.
 const MAX_MEDIA_SIZE = 8 * 1024 * 1024;
 const authDataPath = process.env.WHATSAPP_AUTH_PATH || (process.env.VERCEL ? path.join(os.tmpdir(), '.wwebjs_auth') : path.join(__dirname, '.wwebjs_auth'));
@@ -96,6 +117,10 @@ process.once('exit', releaseInstanceLock);
 
 // Servir archivos estáticos del frontend
 app.use(express.static(path.join(__dirname, 'public')));
+app.use((req, res, next) => {
+    if (isAuthorized(req.get('authorization')?.replace(/^Bearer\s+/i, ''))) return next();
+    res.status(401).json({ ok: false, error: 'No autorizado' });
+});
 app.use(express.json());
 
 // Estado de la conexión
@@ -109,6 +134,19 @@ let connectionState = {
 let client = null;
 let closingClient = false;
 let chatRefreshTimer = null;
+let dashboardBatchRunning = false;
+const groupMonitor = new GroupMonitorService(summaryService);
+
+function emitDashboardGroups(target = io) {
+    target.emit('dashboard_groups', {
+        groups: groupMonitor.getAll(),
+        provider: summaryService.getProviderName()
+    });
+}
+
+function isWhatsAppClientReady(whatsappClient = client) {
+    return Boolean(whatsappClient && client === whatsappClient && !closingClient && connectionState.status === 'connected');
+}
 
 /**
  * Resuelve de forma inteligente el nombre legible de un chat o contacto,
@@ -179,8 +217,8 @@ function formatMessage(msg) {
 /**
  * Normaliza y formatea la lista de chats para el frontend
  */
-async function formatChats(rawChats) {
-    const formatted = await Promise.all(rawChats.map(async (chat) => {
+function formatChats(rawChats) {
+    const formatted = rawChats.map((chat) => {
         let lastMessageText = '';
         let lastMessageTime = null;
 
@@ -191,7 +229,13 @@ async function formatChats(rawChats) {
             }
         }
 
-        const resolvedName = await resolveChatDisplayName(chat);
+        const name = chat.name || chat.formattedTitle || '';
+        const unresolved = !name || name.includes('@lid') || name === chat.id?.user || (/^\d{12,}$/.test(name) && chat.id?._serialized?.includes('@lid'));
+        const resolvedName = unresolved
+            ? chat.isGroup
+                ? (name && !name.includes('@lid') ? name : 'Grupo de WhatsApp')
+                : chat.id?.server === 'c.us' && chat.id?.user ? `+${chat.id.user}` : 'Usuario de WhatsApp'
+            : name;
 
         return {
             id: chat.id._serialized,
@@ -201,7 +245,7 @@ async function formatChats(rawChats) {
             timestamp: lastMessageTime || (chat.timestamp ? chat.timestamp * 1000 : Date.now()),
             lastMessage: lastMessageText
         };
-    }));
+    });
 
     return formatted.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 }
@@ -212,7 +256,11 @@ function scheduleChatListRefresh(whatsappClient) {
         if (client !== whatsappClient || connectionState.status !== 'connected') return;
         try {
             const formatted = await formatChats(await whatsappClient.getChats());
-            if (client === whatsappClient && connectionState.status === 'connected') io.emit('chats_list', formatted);
+            if (client === whatsappClient && connectionState.status === 'connected') {
+                io.emit('chats_list', formatted);
+                groupMonitor.syncGroups(formatted);
+                emitDashboardGroups(io);
+            }
         } catch (err) {
             console.error('Error actualizando conversaciones:', err);
         }
@@ -367,12 +415,24 @@ function initWhatsAppClient() {
         io.emit('status_change', connectionState);
 
         // Notificar y cargar conversaciones iniciales
+        const chatsStartedAt = Date.now();
+        let chatLoadStage = 'getChats';
+        console.log(`[CHATS LOAD START] (+${((chatsStartedAt - initStartedAt) / 1000).toFixed(1)}s desde inicio)`);
         try {
+            const fetchStartedAt = Date.now();
             const rawChats = await whatsappClient.getChats();
+            const fetchedAt = Date.now();
+            console.log(`[CHATS FETCHED] (+${((fetchedAt - initStartedAt) / 1000).toFixed(1)}s; getChats=${((fetchedAt - fetchStartedAt) / 1000).toFixed(1)}s; cantidad=${rawChats.length})`);
+            chatLoadStage = 'formatChats';
             const formatted = await formatChats(rawChats);
+            const formattedAt = Date.now();
+            console.log(`[CHATS FORMATTED] (+${((formattedAt - initStartedAt) / 1000).toFixed(1)}s; formatChats=${((formattedAt - fetchedAt) / 1000).toFixed(1)}s; cantidad=${formatted.length})`);
             io.emit('chats_list', formatted);
+            groupMonitor.syncGroups(formatted);
+            emitDashboardGroups(io);
+            console.log(`[CHATS SENT] (+${((Date.now() - initStartedAt) / 1000).toFixed(1)}s; carga total=${((Date.now() - chatsStartedAt) / 1000).toFixed(1)}s)`);
         } catch (err) {
-            console.error('Error al obtener conversaciones iniciales:', err);
+            console.error(`[CHATS LOAD ERROR] fase=${chatLoadStage} (+${((Date.now() - initStartedAt) / 1000).toFixed(1)}s):`, err);
         }
     });
 
@@ -385,6 +445,8 @@ function initWhatsAppClient() {
         connectionState.status = 'disconnected';
         connectionState.qrCode = null;
         connectionState.info = null;
+        groupMonitor.clear();
+        emitDashboardGroups(io);
         io.emit('status_change', { ...connectionState, error: 'Fallo al autenticar' });
         try {
             await whatsappClient.destroy();
@@ -408,6 +470,8 @@ function initWhatsAppClient() {
             await whatsappClient.destroy();
             if (reason === 'LOGOUT') {
                 await fs.promises.rm(authSessionPath, { recursive: true, force: true, maxRetries: 10 });
+                groupMonitor.clear();
+                emitDashboardGroups(io);
             }
         } catch (err) {
             console.error('Error cerrando cliente desconectado:', err);
@@ -429,6 +493,11 @@ function initWhatsAppClient() {
         try {
             const formattedMsg = formatMessage(msg);
             io.emit('new_message', formattedMsg);
+
+            const updatedGroup = groupMonitor.onNewMessage(formattedMsg);
+            if (updatedGroup) {
+                io.emit('group_summary_update', updatedGroup);
+            }
 
             scheduleChatListRefresh(whatsappClient);
         } catch (err) {
@@ -465,15 +534,18 @@ function initWhatsAppClient() {
 io.on('connection', async (socket) => {
     console.log('Nuevo cliente web conectado a socket');
 
-    // Enviar estado actual de inmediato
+    // Enviar estado actual de inmediato y configuración de IA
     socket.emit('status_change', connectionState);
+    socket.emit('dashboard_config', { provider: summaryService.getProviderName() });
 
-    // Si ya está conectado, enviar lista de chats
+    // Si ya está conectado, enviar lista de chats y grupos monitoreados
     if (client && connectionState.status === 'connected') {
         try {
             const rawChats = await client.getChats();
             const formatted = await formatChats(rawChats);
             socket.emit('chats_list', formatted);
+            groupMonitor.syncGroups(formatted);
+            emitDashboardGroups(socket);
         } catch (err) {
             console.error('Error al enviar chats al nuevo socket:', err);
         }
@@ -596,6 +668,7 @@ io.on('connection', async (socket) => {
 
     // Generar resumen con la capa de abstracción SummaryService
     socket.on('generate_summary', async (data, acknowledge) => {
+        if (!allowSummary(socket.handshake.address)) return acknowledge?.({ ok: false, error: 'Límite de resúmenes alcanzado. Intenta de nuevo en un minuto.' });
         try {
             let messages = data?.messages;
 
@@ -644,6 +717,93 @@ io.on('connection', async (socket) => {
         }
     });
 
+    // Obtener listado actual de grupos para el Dashboard Operativo
+    socket.on('get_dashboard_groups', async (acknowledge) => {
+        if (!client || closingClient || connectionState.status !== 'connected') {
+            emitDashboardGroups(socket);
+            return acknowledge?.({ ok: true, groups: [] });
+        }
+        try {
+            if (groupMonitor.getAll().length === 0) {
+                const rawChats = await client.getChats();
+                const formatted = await formatChats(rawChats);
+                groupMonitor.syncGroups(formatted);
+            }
+            const groups = groupMonitor.getAll();
+            emitDashboardGroups(socket);
+            acknowledge?.({ ok: true, groups, provider: summaryService.getProviderName() });
+        } catch (err) {
+            console.error('Error obteniendo grupos del dashboard:', err);
+            acknowledge?.({ ok: false, error: err.message || 'No se pudieron obtener los grupos' });
+        }
+    });
+
+    // Analizar o actualizar el resumen de un grupo específico en el Dashboard
+    socket.on('analyze_group', async (data, acknowledge) => {
+        const whatsappClient = client;
+        try {
+            if (!isWhatsAppClientReady(whatsappClient)) {
+                throw new Error('WhatsApp no está conectado');
+            }
+            const { groupId, force = false, messageLimit = 50 } = data || {};
+            if (typeof groupId !== 'string' || !groupId.trim()) {
+                throw new Error('Identificador de grupo no válido');
+            }
+
+            const updatedGroup = await groupMonitor.analyzeGroup(whatsappClient, groupId, {
+                force: Boolean(force),
+                messageLimit,
+                onUpdate: (group) => io.emit('group_summary_update', group),
+                isClientActive: () => isWhatsAppClientReady(whatsappClient)
+            });
+
+            acknowledge?.({
+                ok: true,
+                group: updatedGroup,
+                provider: summaryService.getProviderName()
+            });
+        } catch (err) {
+            console.error('Error analizando grupo del dashboard:', err);
+            acknowledge?.({
+                ok: false,
+                error: err.message || 'No se pudo analizar el grupo'
+            });
+        }
+    });
+
+    // Analizar en lote los grupos seleccionados o pendientes del Dashboard
+    socket.on('analyze_dashboard_groups', async (data, acknowledge) => {
+        const whatsappClient = client;
+        if (!isWhatsAppClientReady(whatsappClient)) {
+            return acknowledge?.({ ok: false, error: 'WhatsApp no está conectado' });
+        }
+        if (dashboardBatchRunning) {
+            return acknowledge?.({ ok: false, error: 'Ya hay un análisis de grupos en progreso' });
+        }
+
+        const { groupIds, force = false, messageLimit = 50 } = data || {};
+        const targetIds = Array.isArray(groupIds) && groupIds.length > 0
+            ? groupIds.slice(0, 25)
+            : groupMonitor.getAll().map(g => g.id).slice(0, 10);
+
+        dashboardBatchRunning = true;
+        try {
+            const results = await groupMonitor.analyzeGroupsBatch(whatsappClient, targetIds, {
+                force: Boolean(force),
+                messageLimit,
+                delayMs: summaryService.getProviderName() === 'GeminiProvider' ? 350 : 50,
+                onUpdate: (group) => io.emit('group_summary_update', group),
+                isClientActive: () => isWhatsAppClientReady(whatsappClient)
+            });
+            acknowledge?.({ ok: true, results, provider: summaryService.getProviderName() });
+        } catch (err) {
+            console.error('Error en análisis por lote de grupos:', err);
+            acknowledge?.({ ok: false, error: err.message || 'Error al analizar los grupos' });
+        } finally {
+            dashboardBatchRunning = false;
+        }
+    });
+
     // Desconectar sesión manualmente
     socket.on('disconnect_session', async () => {
         const whatsappClient = client;
@@ -669,6 +829,8 @@ io.on('connection', async (socket) => {
                 releaseInstanceLock();
             }
         }
+        groupMonitor.clear();
+        emitDashboardGroups(io);
         connectionState.status = 'disconnected';
         connectionState.qrCode = null;
         connectionState.info = null;
@@ -678,11 +840,23 @@ io.on('connection', async (socket) => {
 
 // Rutas API REST alternativas de apoyo
 app.get('/api/status', (req, res) => {
-    res.json(connectionState);
+    res.json({
+        ...connectionState,
+        provider: summaryService.getProviderName()
+    });
+});
+
+app.get('/api/dashboard/groups', (req, res) => {
+    res.json({
+        ok: true,
+        groups: groupMonitor.getAll(),
+        provider: summaryService.getProviderName()
+    });
 });
 
 // Endpoint REST alternativo para generación de resúmenes
 app.post('/api/summary', async (req, res) => {
+    if (!allowSummary(req.ip)) return res.status(429).json({ ok: false, error: 'Límite de resúmenes alcanzado. Intenta de nuevo en un minuto.' });
     try {
         const { messages } = req.body;
         if (!Array.isArray(messages)) {
@@ -695,7 +869,7 @@ app.post('/api/summary', async (req, res) => {
     }
 });
 
-server.listen(PORT, () => {
+server.listen(PORT, HOST, () => {
     console.log(`===============================================`);
     console.log(` Servidor de WhatsApp Web iniciado en puerto ${PORT}`);
     console.log(` Abre http://localhost:${PORT} en tu navegador`);

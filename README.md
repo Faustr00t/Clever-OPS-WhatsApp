@@ -51,6 +51,12 @@ El proyecto incluye integración directa con **Google Gemini** para resumir conv
    ```
 3. Si no configuras la clave, el sistema automáticamente usará el proveedor simulado (`MockSummaryProvider`) sin que la aplicación falle.
 
+## Acceso remoto
+
+La ejecución local escucha solo en `127.0.0.1`. Para exponer la app, configura `HOST=0.0.0.0` y un token privado `APP_TOKEN` en el entorno (por ejemplo, en `.env`); el servidor no iniciará en una interfaz externa sin ese token. La app lo pedirá al conectar y lo conservará solo en la pestaña actual. Las llamadas HTTP protegidas deben enviar `Authorization: Bearer <APP_TOKEN>`.
+
+`POST /api/summary` y el evento Socket.io `generate_summary` comparten un límite de 5 solicitudes por minuto y por IP. El contador es en memoria por proceso.
+
 ## Requisitos Previos
 
 - **Node.js** v18 o superior instalado en el equipo.

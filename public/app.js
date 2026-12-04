@@ -1,8 +1,18 @@
 // Cliente Socket.io y lógica de interfaz
-const socket = io();
+const socket = io({ auth: { token: sessionStorage.getItem('appToken') || '' } });
+socket.on('connect_error', (error) => {
+    if (error.message !== 'unauthorized') return;
+    const token = prompt('Ingresa el token de acceso de la aplicación:');
+    if (!token) return;
+    sessionStorage.setItem('appToken', token);
+    socket.auth.token = token;
+    socket.connect();
+});
 
 // Estado en memoria de la UI
 let currentStatus = 'disconnected';
+let previousStatus = 'disconnected';
+let activeView = 'dashboard';
 let chats = [];
 let activeChatId = null;
 let currentChatMessages = [];
@@ -11,12 +21,103 @@ let hasOlderMessages = false;
 let olderMessagesLoading = false;
 let summaryInFlight = false;
 
-// Elementos del DOM
+// Estado del Dashboard Operativo y Grupos
+let dashboardGroups = [];
+let activeProviderName = 'MockSummaryProvider';
+let dashboardFilter = 'all';
+let autoAnalysisTriggeredForSession = false;
+let dashboardBatchInFlight = false;
+
+const PREFS_STORAGE_KEY = 'wa_monitor_prefs_v1';
+const EXCLUDED_GROUPS_KEY = 'wa_monitor_excluded_groups_v1';
+
+function loadPreferences() {
+    try {
+        const raw = JSON.parse(localStorage.getItem(PREFS_STORAGE_KEY) || '{}');
+        return {
+            autoAnalyze: raw.autoAnalyze !== false,
+            messageLimit: [20, 30, 50].includes(Number(raw.messageLimit)) ? Number(raw.messageLimit) : 50,
+            autoLimit: ['5', '10', '20', 'all'].includes(String(raw.autoLimit)) ? String(raw.autoLimit) : '10'
+        };
+    } catch {
+        return { autoAnalyze: true, messageLimit: 50, autoLimit: '10' };
+    }
+}
+
+function savePreferences(prefs) {
+    try {
+        localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+    } catch (err) {
+        console.warn('No se pudieron guardar las preferencias:', err);
+    }
+}
+
+function loadExcludedGroups() {
+    try {
+        const parsed = JSON.parse(localStorage.getItem(EXCLUDED_GROUPS_KEY) || '[]');
+        return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch {
+        return new Set();
+    }
+}
+
+function saveExcludedGroups(excludedSet) {
+    try {
+        localStorage.setItem(EXCLUDED_GROUPS_KEY, JSON.stringify([...excludedSet]));
+    } catch (err) {
+        console.warn('No se pudieron guardar los grupos excluidos:', err);
+    }
+}
+
+let userPrefs = loadPreferences();
+let excludedGroupIds = loadExcludedGroups();
+
+// Elementos del DOM - Navegación y conexión
+const navButtons = document.querySelectorAll('.nav-item[data-view]');
+const workspaceViews = {
+    dashboard: document.getElementById('view-dashboard'),
+    whatsapp: document.getElementById('view-whatsapp'),
+    groups: document.getElementById('view-groups'),
+    settings: document.getElementById('view-settings')
+};
+const navBadgeStoppers = document.getElementById('nav-badge-stoppers');
+const navBadgeUnread = document.getElementById('nav-badge-unread');
+const navBadgeGroups = document.getElementById('nav-badge-groups');
+
 const statusDot = document.getElementById('status-dot');
 const statusText = document.getElementById('status-text');
 const btnConnect = document.getElementById('btn-connect');
 const btnDisconnect = document.getElementById('btn-disconnect');
 const userDisplayName = document.getElementById('user-display-name');
+
+// Elementos del DOM - Dashboard
+const dashboardAuthBanner = document.getElementById('dashboard-auth-banner');
+const btnDashboardConnect = document.getElementById('btn-dashboard-connect');
+const dashboardKpis = document.getElementById('dashboard-kpis');
+const dashboardToolbar = document.getElementById('dashboard-toolbar');
+const dashboardGroupsGrid = document.getElementById('dashboard-groups-grid');
+const dashboardProviderBadge = document.getElementById('dashboard-provider-badge');
+const btnAnalyzeAllDashboard = document.getElementById('btn-analyze-all-dashboard');
+const dashboardSearchInput = document.getElementById('dashboard-search');
+const dashboardFilters = document.getElementById('dashboard-filters');
+const kpiTotalGroups = document.getElementById('kpi-total-groups');
+const kpiAnalyzedGroups = document.getElementById('kpi-analyzed-groups');
+const kpiStopperGroups = document.getElementById('kpi-stopper-groups');
+const kpiPendingGroups = document.getElementById('kpi-pending-groups');
+
+// Elementos del DOM - Grupos y Configuración
+const groupsSearchInput = document.getElementById('groups-search');
+const groupsDirectoryList = document.getElementById('groups-directory-list');
+const btnGroupsSelectAll = document.getElementById('btn-groups-select-all');
+const settingsConnectionStatus = document.getElementById('settings-connection-status');
+const settingsAccountName = document.getElementById('settings-account-name');
+const settingsAccountWid = document.getElementById('settings-account-wid');
+const settingsAiProvider = document.getElementById('settings-ai-provider');
+const btnSettingsConnect = document.getElementById('btn-settings-connect');
+const btnSettingsDisconnect = document.getElementById('btn-settings-disconnect');
+const settingAutoAnalyze = document.getElementById('setting-auto-analyze');
+const settingMessageLimit = document.getElementById('setting-message-limit');
+const settingAutoLimit = document.getElementById('setting-auto-limit');
 
 const searchInput = document.getElementById('search-input');
 const chatListContainer = document.getElementById('chat-list');
@@ -91,10 +192,110 @@ function getInitials(name) {
 }
 
 /**
+ * Formatea fecha y hora completa para tarjetas operativas del Dashboard
+ */
+function formatActivityDate(timestamp) {
+    if (!timestamp) return 'Sin registro';
+    const date = new Date(timestamp);
+    const now = new Date();
+    const timePart = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    if (date.toDateString() === now.toDateString()) {
+        return `Hoy, ${timePart}`;
+    }
+
+    const yesterday = new Date(now);
+    yesterday.setDate(now.getDate() - 1);
+    if (date.toDateString() === yesterday.toDateString()) {
+        return `Ayer, ${timePart}`;
+    }
+
+    return `${date.toLocaleDateString([], { day: '2-digit', month: '2-digit', year: '2-digit' })}, ${timePart}`;
+}
+
+/**
+ * Cambia la vista activa dentro de la barra lateral permanente
+ */
+function setActiveView(viewName) {
+    if (!workspaceViews[viewName]) return;
+    activeView = viewName;
+
+    navButtons.forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.view === viewName);
+    });
+
+    Object.entries(workspaceViews).forEach(([key, section]) => {
+        section.classList.toggle('hidden', key !== viewName);
+    });
+}
+
+function updateProviderBadges() {
+    if (dashboardProviderBadge) {
+        dashboardProviderBadge.textContent = activeProviderName === 'GeminiProvider'
+            ? 'IA: Google Gemini'
+            : `IA: ${activeProviderName}`;
+    }
+    if (settingsAiProvider) {
+        settingsAiProvider.textContent = activeProviderName === 'GeminiProvider'
+            ? 'GeminiProvider (Google Gemini Activo)'
+            : `${activeProviderName} (Simulado)`;
+    }
+}
+
+function updateNavBadges() {
+    const monitored = dashboardGroups.filter(g => !excludedGroupIds.has(g.id));
+    const stopperCount = monitored.filter(g => Array.isArray(g.summary?.stoppers) && g.summary.stoppers.length > 0).length;
+
+    if (navBadgeStoppers) {
+        navBadgeStoppers.textContent = String(stopperCount);
+        navBadgeStoppers.classList.toggle('hidden', stopperCount === 0);
+    }
+
+    if (navBadgeGroups) {
+        navBadgeGroups.textContent = String(dashboardGroups.length);
+        navBadgeGroups.classList.toggle('hidden', dashboardGroups.length === 0);
+    }
+
+    if (navBadgeUnread) {
+        const totalUnread = chats.reduce((acc, chat) => acc + (chat.unreadCount || 0), 0);
+        navBadgeUnread.textContent = totalUnread > 99 ? '99+' : String(totalUnread);
+        navBadgeUnread.classList.toggle('hidden', totalUnread === 0);
+    }
+}
+
+function syncSettingsUI(state) {
+    if (settingsConnectionStatus) {
+        const labels = {
+            connected: '🟢 Conectado',
+            connecting: '🟡 Conectando...',
+            disconnected: '🔴 Desconectado'
+        };
+        settingsConnectionStatus.textContent = labels[state?.status || currentStatus] || 'Desconectado';
+    }
+    if (settingsAccountName) {
+        settingsAccountName.textContent = state?.info?.pushname || (currentStatus === 'connected' ? 'Usuario de WhatsApp' : '-');
+    }
+    if (settingsAccountWid) {
+        settingsAccountWid.textContent = state?.info?.wid || '-';
+    }
+    if (btnSettingsConnect && btnSettingsDisconnect) {
+        const isDisconnected = (state?.status || currentStatus) === 'disconnected';
+        btnSettingsConnect.classList.toggle('hidden', !isDisconnected);
+        btnSettingsDisconnect.classList.toggle('hidden', isDisconnected);
+    }
+    if (settingAutoAnalyze) settingAutoAnalyze.checked = userPrefs.autoAnalyze;
+    if (settingMessageLimit) settingMessageLimit.value = String(userPrefs.messageLimit);
+    if (settingAutoLimit) settingAutoLimit.value = String(userPrefs.autoLimit);
+    updateProviderBadges();
+}
+
+/**
  * Actualiza los indicadores visuales de estado de conexión
  */
 function updateConnectionUI(state) {
+    const prev = previousStatus;
     currentStatus = state.status;
+    previousStatus = state.status;
 
     // Quitar clases anteriores
     statusDot.className = 'status-dot';
@@ -111,6 +312,12 @@ function updateConnectionUI(state) {
                 userDisplayName.textContent = state.info.pushname;
             } else {
                 userDisplayName.textContent = 'WhatsApp Web';
+            }
+
+            // Dashboard es la vista predeterminada después del inicio de sesión
+            if (prev !== 'connected') {
+                autoAnalysisTriggeredForSession = false;
+                setActiveView('dashboard');
             }
             break;
 
@@ -136,9 +343,16 @@ function updateConnectionUI(state) {
             btnConnect.classList.remove('hidden');
             btnDisconnect.classList.add('hidden');
             userDisplayName.textContent = 'WhatsApp';
+            autoAnalysisTriggeredForSession = false;
+            dashboardGroups = [];
             hideQRModal();
             break;
     }
+
+    syncSettingsUI(state);
+    renderDashboard();
+    renderGroupsDirectory();
+    updateNavBadges();
 }
 
 /**
@@ -378,6 +592,333 @@ function escapeHTML(str) {
 }
 
 /* =====================================
+   DASHBOARD OPERATIVO Y GRUPOS
+   ===================================== */
+
+const ANALYSIS_STATUS_META = {
+    completed: { label: 'Actualizado', className: 'analysis-completed' },
+    analyzing: { label: 'Analizando...', className: 'analysis-analyzing' },
+    outdated: { label: 'Cambios recientes', className: 'analysis-outdated' },
+    pending: { label: 'Pendiente', className: 'analysis-pending' },
+    empty: { label: 'Sin texto reciente', className: 'analysis-empty' },
+    error: { label: 'Error', className: 'analysis-error' }
+};
+
+function getAnalysisStatusMeta(status) {
+    return ANALYSIS_STATUS_META[status] || ANALYSIS_STATUS_META.pending;
+}
+
+function formatRecentCountLabel(group) {
+    if (typeof group.recentMessagesCount === 'number') {
+        const suffix = group.hasMoreRecentMessages ? '+' : '';
+        return `${group.recentMessagesCount}${suffix} mensajes recientes`;
+    }
+    return group.unreadCount > 0 ? `${group.unreadCount} sin leer` : 'Por contar';
+}
+
+function openGroupConversation(groupId) {
+    setActiveView('whatsapp');
+    const targetChat = chats.find(c => c.id === groupId) || (() => {
+        const group = dashboardGroups.find(g => g.id === groupId);
+        return group ? { id: group.id, name: group.name } : null;
+    })();
+    if (targetChat) {
+        selectChat(targetChat);
+    }
+}
+
+function renderSummaryModalContent(summary, provider) {
+    summaryLoading.classList.add('hidden');
+    summaryError.classList.add('hidden');
+    summaryContent.classList.remove('hidden');
+
+    summaryProviderName.textContent = provider || activeProviderName || 'MockSummaryProvider';
+    if (summaryProviderTag) {
+        if ((provider || activeProviderName) === 'GeminiProvider') {
+            summaryProviderTag.textContent = 'Google Gemini (Real)';
+            summaryProviderTag.className = 'badge-tag badge-tag-gemini';
+        } else {
+            summaryProviderTag.textContent = 'Simulado';
+            summaryProviderTag.className = 'badge-tag';
+        }
+    }
+
+    summaryTopic.textContent = summary.topic || '-';
+    const participantsList = Array.isArray(summary.participants)
+        ? summary.participants.join(', ')
+        : (summary.participants || '-');
+    summaryParticipants.textContent = participantsList || '-';
+    summaryPending.textContent = summary.pendingTasks || '-';
+    summaryDate.textContent = summary.detectedDates || '-';
+
+    summaryRawText.replaceChildren();
+    const stoppers = Array.isArray(summary.stoppers) ? summary.stoppers : [];
+    summaryRawText.parentElement.classList.toggle('summary-clear', stoppers.length === 0);
+    (stoppers.length ? stoppers : ['Hurra, no hay Stoppers. Por ahora']).forEach(stopper => {
+        const item = document.createElement('li');
+        item.textContent = stopper;
+        summaryRawText.appendChild(item);
+    });
+}
+
+function openGroupSummaryModal(group) {
+    if (!group?.summary) return;
+    summaryModal.classList.remove('hidden');
+    renderSummaryModalContent(group.summary, group.provider || activeProviderName);
+}
+
+function analyzeSingleGroup(groupId, force = true) {
+    if (!groupId || currentStatus !== 'connected') return;
+    socket.emit('analyze_group', {
+        groupId,
+        force,
+        messageLimit: userPrefs.messageLimit
+    }, (res) => {
+        if (res && res.ok && res.group) {
+            upsertDashboardGroup(res.group);
+        }
+    });
+}
+
+function analyzeDashboardBatch(groupIds, force = false) {
+    if (currentStatus !== 'connected' || dashboardBatchInFlight) return;
+    if (!Array.isArray(groupIds) || groupIds.length === 0) return;
+
+    dashboardBatchInFlight = true;
+    if (btnAnalyzeAllDashboard) {
+        btnAnalyzeAllDashboard.disabled = true;
+        btnAnalyzeAllDashboard.querySelector('span').textContent = 'Analizando grupos...';
+    }
+
+    socket.emit('analyze_dashboard_groups', {
+        groupIds,
+        force,
+        messageLimit: userPrefs.messageLimit
+    }, () => {
+        dashboardBatchInFlight = false;
+        if (btnAnalyzeAllDashboard) {
+            btnAnalyzeAllDashboard.disabled = false;
+            btnAnalyzeAllDashboard.querySelector('span').textContent = '↻ Analizar grupos';
+        }
+    });
+}
+
+function triggerAutoAnalysisIfNeeded() {
+    if (!userPrefs.autoAnalyze || autoAnalysisTriggeredForSession || currentStatus !== 'connected') return;
+    const monitored = dashboardGroups.filter(g => !excludedGroupIds.has(g.id));
+    const pending = monitored.filter(g => g.analysisStatus === 'pending');
+    if (pending.length === 0) {
+        if (monitored.length > 0) autoAnalysisTriggeredForSession = true;
+        return;
+    }
+
+    autoAnalysisTriggeredForSession = true;
+    const maxCount = userPrefs.autoLimit === 'all' ? pending.length : Number(userPrefs.autoLimit) || 10;
+    const targetIds = pending.slice(0, maxCount).map(g => g.id);
+    analyzeDashboardBatch(targetIds, false);
+}
+
+function upsertDashboardGroup(updatedGroup) {
+    if (!updatedGroup || !updatedGroup.id) return;
+    const idx = dashboardGroups.findIndex(g => g.id === updatedGroup.id);
+    if (idx >= 0) {
+        dashboardGroups[idx] = { ...dashboardGroups[idx], ...updatedGroup };
+    } else {
+        dashboardGroups.push(updatedGroup);
+    }
+    dashboardGroups.sort((a, b) => (b.lastActivity || 0) - (a.lastActivity || 0));
+    renderDashboard();
+    renderGroupsDirectory();
+    updateNavBadges();
+}
+
+function renderDashboard() {
+    if (!dashboardGroupsGrid) return;
+
+    const isConnected = currentStatus === 'connected';
+    dashboardAuthBanner?.classList.toggle('hidden', isConnected);
+    dashboardKpis?.classList.toggle('hidden', !isConnected);
+    dashboardToolbar?.classList.toggle('hidden', !isConnected);
+    dashboardGroupsGrid.classList.toggle('hidden', !isConnected);
+    btnAnalyzeAllDashboard?.classList.toggle('hidden', !isConnected);
+
+    if (!isConnected) return;
+
+    const monitoredGroups = dashboardGroups.filter(g => !excludedGroupIds.has(g.id));
+    const analyzedCount = monitoredGroups.filter(g => g.analysisStatus === 'completed' || g.analysisStatus === 'empty').length;
+    const stoppersCount = monitoredGroups.filter(g => Array.isArray(g.summary?.stoppers) && g.summary.stoppers.length > 0).length;
+    const pendingCount = monitoredGroups.filter(g => ['pending', 'outdated', 'analyzing'].includes(g.analysisStatus)).length;
+
+    if (kpiTotalGroups) kpiTotalGroups.textContent = String(monitoredGroups.length);
+    if (kpiAnalyzedGroups) kpiAnalyzedGroups.textContent = String(analyzedCount);
+    if (kpiStopperGroups) kpiStopperGroups.textContent = String(stoppersCount);
+    if (kpiPendingGroups) kpiPendingGroups.textContent = String(pendingCount);
+
+    const term = (dashboardSearchInput?.value || '').toLowerCase().trim();
+    const filtered = monitoredGroups.filter(group => {
+        if (dashboardFilter === 'stoppers') {
+            if (!Array.isArray(group.summary?.stoppers) || group.summary.stoppers.length === 0) return false;
+        } else if (dashboardFilter === 'active') {
+            if ((group.recentMessagesCount || 0) === 0 && group.unreadCount === 0 && !group.lastMessage) return false;
+        } else if (dashboardFilter === 'pending') {
+            if (!['pending', 'outdated', 'analyzing', 'error'].includes(group.analysisStatus)) return false;
+        }
+
+        if (!term) return true;
+        const searchable = [
+            group.name,
+            group.summary?.topic,
+            group.summary?.pendingTasks,
+            ...(group.summary?.stoppers || []),
+            ...(group.summary?.participants || [])
+        ].filter(Boolean).join(' ').toLowerCase();
+
+        return searchable.includes(term);
+    });
+
+    if (filtered.length === 0) {
+        dashboardGroupsGrid.innerHTML = `
+            <div class="empty-state-list" style="grid-column: 1 / -1;">
+                <p>${monitoredGroups.length === 0 ? 'No hay grupos monitoreados o detectados.' : 'Ningún grupo coincide con el filtro actual.'}</p>
+                <p class="sub-tip">${monitoredGroups.length === 0 ? 'Revisa la pestaña Grupos para habilitar grupos en el Dashboard.' : 'Prueba limpiando la búsqueda o seleccionando "Todos".'}</p>
+            </div>
+        `;
+        return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    filtered.forEach(group => {
+        const stoppers = Array.isArray(group.summary?.stoppers) ? group.summary.stoppers : [];
+        const hasStoppers = stoppers.length > 0;
+        const isClear = group.analysisStatus === 'completed' && !hasStoppers;
+        const statusMeta = getAnalysisStatusMeta(group.analysisStatus);
+
+        const card = document.createElement('article');
+        card.className = `group-card ${hasStoppers ? 'has-stoppers' : (isClear ? 'is-clear' : '')}`;
+        card.dataset.groupId = group.id;
+
+        let summaryHTML = '';
+        if (group.summary) {
+            const participantsText = Array.isArray(group.summary.participants) && group.summary.participants.length > 0
+                ? group.summary.participants.slice(0, 4).join(', ') + (group.summary.participants.length > 4 ? ` +${group.summary.participants.length - 4}` : '')
+                : 'Sin participantes activos';
+
+            const stoppersBlock = hasStoppers
+                ? `<div class="group-summary-stoppers">
+                        <strong>⛔ ${stoppers.length} ${stoppers.length === 1 ? 'Stopper detectado' : 'Stoppers detectados'}</strong>
+                        <ul>${stoppers.slice(0, 2).map(s => `<li>${escapeHTML(s)}</li>`).join('')}</ul>
+                   </div>`
+                : `<div class="group-summary-clear">✓ Sin stoppers bloqueantes</div>`;
+
+            summaryHTML = `
+                <div class="group-summary-topic">${escapeHTML(group.summary.topic || 'Sin resumen disponible')}</div>
+                <div class="group-summary-pending"><strong>Pendientes:</strong> ${escapeHTML(group.summary.pendingTasks || 'Ninguno')}</div>
+                ${stoppersBlock}
+                <div class="group-summary-people">
+                    <span>👥 ${escapeHTML(participantsText)}</span>
+                    <span>📅 ${escapeHTML(group.summary.detectedDates || 'No especificada')}</span>
+                </div>
+            `;
+        } else if (group.analysisStatus === 'analyzing') {
+            summaryHTML = `<div class="group-card-placeholder">Analizando mensajes recientes con IA...</div>`;
+        } else if (group.analysisStatus === 'error') {
+            summaryHTML = `<div class="group-card-error">${escapeHTML(group.error || 'No se pudo generar el resumen.')}</div>`;
+        } else if (group.analysisStatus === 'empty') {
+            summaryHTML = `<div class="group-card-placeholder">No se encontraron mensajes de texto recientes para resumir.</div>`;
+        } else {
+            summaryHTML = `<div class="group-card-placeholder">Pendiente de análisis. Pulsa actualizar para generar el resumen del grupo.</div>`;
+        }
+
+        card.innerHTML = `
+            <div class="group-card-header">
+                <div class="group-card-title-wrap">
+                    <div class="group-card-avatar">${getInitials(group.name)}</div>
+                    <div class="group-card-title-box">
+                        <h3 class="group-card-title" title="${escapeHTML(group.name)}">${escapeHTML(group.name)}</h3>
+                    </div>
+                </div>
+                <span class="analysis-badge ${statusMeta.className}">${statusMeta.label}</span>
+            </div>
+
+            <div class="group-card-meta-row">
+                <span class="group-meta-item">💬 ${escapeHTML(formatRecentCountLabel(group))}</span>
+                <span class="group-meta-item">🕒 ${escapeHTML(formatActivityDate(group.lastActivity))}</span>
+                ${group.unreadCount > 0 ? `<span class="unread-badge">${group.unreadCount}</span>` : ''}
+            </div>
+
+            <div class="group-card-summary">${summaryHTML}</div>
+
+            <div class="group-card-footer">
+                <button type="button" class="btn-primary btn-compact" data-action="open-chat">
+                    <span>Ver conversación</span>
+                </button>
+                <div class="group-card-footer-actions">
+                    ${group.summary ? `<button type="button" class="btn-secondary btn-compact" data-action="view-detail" title="Ver detalle y copiar">Detalle</button>` : ''}
+                    <button type="button" class="btn-secondary btn-compact" data-action="analyze-group" title="Actualizar análisis con IA" ${group.analysisStatus === 'analyzing' ? 'disabled' : ''}>↻</button>
+                </div>
+            </div>
+        `;
+
+        fragment.appendChild(card);
+    });
+
+    dashboardGroupsGrid.replaceChildren(fragment);
+}
+
+function renderGroupsDirectory() {
+    if (!groupsDirectoryList) return;
+
+    if (currentStatus !== 'connected') {
+        groupsDirectoryList.innerHTML = `
+            <div class="empty-state-list">
+                <p>Conecta tu cuenta de WhatsApp para listar los grupos detectados.</p>
+            </div>
+        `;
+        return;
+    }
+
+    const term = (groupsSearchInput?.value || '').toLowerCase().trim();
+    const filtered = dashboardGroups.filter(g => !term || (g.name || '').toLowerCase().includes(term));
+
+    if (filtered.length === 0) {
+        groupsDirectoryList.innerHTML = `
+            <div class="empty-state-list">
+                <p>${dashboardGroups.length === 0 ? 'No se detectaron grupos en tu cuenta.' : 'No hay grupos que coincidan con tu búsqueda.'}</p>
+            </div>
+        `;
+        return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    filtered.forEach(group => {
+        const isMonitored = !excludedGroupIds.has(group.id);
+        const statusMeta = getAnalysisStatusMeta(group.analysisStatus);
+        const row = document.createElement('div');
+        row.className = 'group-dir-row';
+        row.dataset.groupId = group.id;
+
+        row.innerHTML = `
+            <div class="group-dir-left">
+                <input type="checkbox" class="group-dir-check" data-action="toggle-monitor" ${isMonitored ? 'checked' : ''} title="Mostrar en Dashboard">
+                <div class="group-dir-info">
+                    <span class="group-dir-name">${escapeHTML(group.name)}</span>
+                    <span class="group-dir-sub">${escapeHTML(formatRecentCountLabel(group))} · Última actividad: ${escapeHTML(formatActivityDate(group.lastActivity))}</span>
+                </div>
+            </div>
+            <div class="group-dir-actions">
+                <span class="analysis-badge ${statusMeta.className}">${statusMeta.label}</span>
+                <button type="button" class="btn-secondary btn-compact" data-action="analyze-group" ${group.analysisStatus === 'analyzing' ? 'disabled' : ''}>Analizar</button>
+                <button type="button" class="btn-primary btn-compact" data-action="open-chat">Ver conversación</button>
+            </div>
+        `;
+
+        fragment.appendChild(row);
+    });
+
+    groupsDirectoryList.replaceChildren(fragment);
+}
+
+/* =====================================
    MANEJO DE EVENTOS DE SOCKET.IO
    ===================================== */
 
@@ -385,6 +926,29 @@ function escapeHTML(str) {
 socket.on('status_change', (state) => {
     console.log('Cambio de estado:', state);
     updateConnectionUI(state);
+});
+
+socket.on('dashboard_config', (config) => {
+    if (config?.provider) {
+        activeProviderName = config.provider;
+        updateProviderBadges();
+    }
+});
+
+socket.on('dashboard_groups', (payload) => {
+    if (payload?.provider) {
+        activeProviderName = payload.provider;
+        updateProviderBadges();
+    }
+    dashboardGroups = Array.isArray(payload?.groups) ? payload.groups : [];
+    renderDashboard();
+    renderGroupsDirectory();
+    updateNavBadges();
+    triggerAutoAnalysisIfNeeded();
+});
+
+socket.on('group_summary_update', (updatedGroup) => {
+    upsertDashboardGroup(updatedGroup);
 });
 
 // Progreso de carga interna de WhatsApp Web
@@ -402,6 +966,7 @@ socket.on('loading_progress', (data) => {
 socket.on('chats_list', (newChats) => {
     chats = newChats;
     renderChats();
+    updateNavBadges();
 });
 
 // Lista de mensajes de la conversación activa
@@ -526,33 +1091,51 @@ messageForm.addEventListener('submit', (event) => {
 });
 
 /* =====================================
-   INTERACCIONES DE USUARIO
+   INTERACCIONES DE USUARIO Y NAVEGACIÓN
    ===================================== */
 
-// Botón de Conectar
-btnConnect.addEventListener('click', () => {
-    showQRModal(null, 'Iniciando navegador y generando código QR...');
-    socket.emit('start_connection');
+// Navegación lateral permanente
+navButtons.forEach(btn => {
+    btn.addEventListener('click', () => {
+        setActiveView(btn.dataset.view);
+    });
 });
 
-// Botón de Desconectar / Salir
-btnDisconnect.addEventListener('click', () => {
+// Botón de Conectar (sidebar, dashboard hero y configuración)
+function triggerStartConnection() {
+    showQRModal(null, 'Iniciando navegador y generando código QR...');
+    socket.emit('start_connection');
+}
+
+function triggerDisconnectSession() {
     if (confirm('¿Deseas cerrar la sesión de WhatsApp actual?')) {
         socket.emit('disconnect_session');
         chats = [];
+        dashboardGroups = [];
         activeChatId = null;
+        autoAnalysisTriggeredForSession = false;
         renderChats();
+        renderDashboard();
+        renderGroupsDirectory();
+        updateNavBadges();
         conversationView.classList.add('hidden');
         placeholderView.classList.remove('hidden');
     }
-});
+}
+
+btnConnect.addEventListener('click', triggerStartConnection);
+btnDashboardConnect?.addEventListener('click', triggerStartConnection);
+btnSettingsConnect?.addEventListener('click', triggerStartConnection);
+
+btnDisconnect.addEventListener('click', triggerDisconnectSession);
+btnSettingsDisconnect?.addEventListener('click', triggerDisconnectSession);
 
 // Botón para cerrar modal de QR manualmente
 btnCloseQr.addEventListener('click', () => {
     hideQRModal();
 });
 
-// Filtrado en vivo de chats
+// Filtrado en vivo de chats (WhatsApp)
 searchInput.addEventListener('input', () => {
     renderChats();
 });
@@ -562,6 +1145,109 @@ chatListContainer.addEventListener('click', (event) => {
     if (!item) return;
     const chat = chats.find(candidate => candidate.id === item.dataset.chatId);
     if (chat) selectChat(chat);
+});
+
+// Controles del Dashboard Operativo
+dashboardSearchInput?.addEventListener('input', () => {
+    renderDashboard();
+});
+
+dashboardFilters?.addEventListener('click', (event) => {
+    const pill = event.target.closest('.filter-pill');
+    if (!pill) return;
+    dashboardFilter = pill.dataset.filter || 'all';
+    dashboardFilters.querySelectorAll('.filter-pill').forEach(el => {
+        el.classList.toggle('active', el === pill);
+    });
+    renderDashboard();
+});
+
+btnAnalyzeAllDashboard?.addEventListener('click', () => {
+    const monitoredIds = dashboardGroups
+        .filter(g => !excludedGroupIds.has(g.id))
+        .map(g => g.id);
+    if (monitoredIds.length > 0) {
+        analyzeDashboardBatch(monitoredIds, true);
+    }
+});
+
+dashboardGroupsGrid?.addEventListener('click', (event) => {
+    const actionBtn = event.target.closest('[data-action]');
+    if (!actionBtn) return;
+    const card = actionBtn.closest('.group-card');
+    const groupId = card?.dataset.groupId;
+    if (!groupId) return;
+
+    const action = actionBtn.dataset.action;
+    if (action === 'open-chat') {
+        openGroupConversation(groupId);
+    } else if (action === 'analyze-group') {
+        analyzeSingleGroup(groupId, true);
+    } else if (action === 'view-detail') {
+        const group = dashboardGroups.find(g => g.id === groupId);
+        if (group) openGroupSummaryModal(group);
+    }
+});
+
+// Controles de la vista Grupos
+groupsSearchInput?.addEventListener('input', () => {
+    renderGroupsDirectory();
+});
+
+btnGroupsSelectAll?.addEventListener('click', () => {
+    excludedGroupIds.clear();
+    saveExcludedGroups(excludedGroupIds);
+    renderGroupsDirectory();
+    renderDashboard();
+    updateNavBadges();
+});
+
+groupsDirectoryList?.addEventListener('change', (event) => {
+    const checkbox = event.target.closest('[data-action="toggle-monitor"]');
+    if (!checkbox) return;
+    const row = checkbox.closest('.group-dir-row');
+    const groupId = row?.dataset.groupId;
+    if (!groupId) return;
+
+    if (checkbox.checked) {
+        excludedGroupIds.delete(groupId);
+    } else {
+        excludedGroupIds.add(groupId);
+    }
+    saveExcludedGroups(excludedGroupIds);
+    renderDashboard();
+    updateNavBadges();
+});
+
+groupsDirectoryList?.addEventListener('click', (event) => {
+    const actionBtn = event.target.closest('button[data-action]');
+    if (!actionBtn) return;
+    const row = actionBtn.closest('.group-dir-row');
+    const groupId = row?.dataset.groupId;
+    if (!groupId) return;
+
+    const action = actionBtn.dataset.action;
+    if (action === 'open-chat') {
+        openGroupConversation(groupId);
+    } else if (action === 'analyze-group') {
+        analyzeSingleGroup(groupId, true);
+    }
+});
+
+// Controles de Configuración
+settingAutoAnalyze?.addEventListener('change', () => {
+    userPrefs.autoAnalyze = settingAutoAnalyze.checked;
+    savePreferences(userPrefs);
+});
+
+settingMessageLimit?.addEventListener('change', () => {
+    userPrefs.messageLimit = Number(settingMessageLimit.value) || 50;
+    savePreferences(userPrefs);
+});
+
+settingAutoLimit?.addEventListener('change', () => {
+    userPrefs.autoLimit = settingAutoLimit.value || '10';
+    savePreferences(userPrefs);
 });
 
 /* =====================================
@@ -605,38 +1291,11 @@ if (btnGenerateSummary) {
         }, (res) => {
             summaryInFlight = false;
             btnGenerateSummary.disabled = false;
-            summaryLoading.classList.add('hidden');
 
             if (res && res.ok && res.summary) {
-                summaryContent.classList.remove('hidden');
-                summaryProviderName.textContent = res.provider || 'MockSummaryProvider';
-                if (summaryProviderTag) {
-                    if (res.provider === 'GeminiProvider') {
-                        summaryProviderTag.textContent = 'Google Gemini (Real)';
-                        summaryProviderTag.className = 'badge-tag badge-tag-gemini';
-                    } else {
-                        summaryProviderTag.textContent = 'Simulado';
-                        summaryProviderTag.className = 'badge-tag';
-                    }
-                }
-                summaryTopic.textContent = res.summary.topic || '-';
-                
-                const participantsList = Array.isArray(res.summary.participants)
-                    ? res.summary.participants.join(', ')
-                    : (res.summary.participants || '-');
-                summaryParticipants.textContent = participantsList;
-
-                summaryPending.textContent = res.summary.pendingTasks || '-';
-                summaryDate.textContent = res.summary.detectedDates || '-';
-                summaryRawText.replaceChildren();
-                const stoppers = Array.isArray(res.summary.stoppers) ? res.summary.stoppers : [];
-                summaryRawText.parentElement.classList.toggle('summary-clear', stoppers.length === 0);
-                (stoppers.length ? stoppers : ['Hurra, no hay Stoppers. Por ahora']).forEach(stopper => {
-                    const item = document.createElement('li');
-                    item.textContent = stopper;
-                    summaryRawText.appendChild(item);
-                });
+                renderSummaryModalContent(res.summary, res.provider);
             } else {
+                summaryLoading.classList.add('hidden');
                 summaryError.classList.remove('hidden');
                 summaryError.textContent = res?.error || 'No se pudo generar el resumen en este momento.';
             }
@@ -676,3 +1335,9 @@ if (btnCopySummary) {
         }
     });
 }
+
+// Inicializar vista predeterminada y preferencias visuales
+setActiveView('dashboard');
+syncSettingsUI({ status: currentStatus });
+renderDashboard();
+renderGroupsDirectory();

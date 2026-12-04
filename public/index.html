@@ -3,128 +3,343 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>WhatsApp Web - Módulo Experimental</title>
+    <title>WhatsApp Ops - Centro de Monitoreo de Grupos</title>
     <link rel="stylesheet" href="style.css">
-    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>💬</text></svg>">
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>📊</text></svg>">
 </head>
 <body>
     <div class="app-wrapper">
-        <!-- Barra de fondo superior estilo WhatsApp Web -->
+        <!-- Barra de fondo superior -->
         <div class="top-banner"></div>
 
         <div class="app-container">
-            <!-- PANEL LATERAL IZQUIERDO: CONVERSACIONES -->
-            <aside class="sidebar">
-                <!-- Cabecera del Sidebar -->
-                <header class="sidebar-header">
-                    <div class="user-profile">
-                        <div class="avatar-placeholder">
-                            <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/>
-                            </svg>
-                        </div>
-                        <div class="user-info">
-                            <span class="user-title" id="user-display-name">WhatsApp</span>
-                            <!-- Estado de conexión -->
-                            <div class="status-indicator-badge" id="status-badge">
-                                <span class="status-dot status-disconnected" id="status-dot"></span>
-                                <span class="status-text" id="status-text">Desconectado</span>
+            <!-- BARRA LATERAL PERMANENTE DE NAVEGACIÓN -->
+            <nav class="app-nav" aria-label="Navegación principal">
+                <div class="nav-brand">
+                    <div class="nav-brand-icon">📊</div>
+                    <div class="nav-brand-text">
+                        <span class="nav-brand-title">WA Monitor</span>
+                        <span class="nav-brand-subtitle">Centro Operativo</span>
+                    </div>
+                </div>
+
+                <div class="nav-menu" role="tablist">
+                    <button type="button" class="nav-item active" data-view="dashboard" id="nav-dashboard">
+                        <span class="nav-icon">📊</span>
+                        <span class="nav-label">Dashboard</span>
+                        <span class="nav-badge hidden" id="nav-badge-stoppers">0</span>
+                    </button>
+                    <button type="button" class="nav-item" data-view="whatsapp" id="nav-whatsapp">
+                        <span class="nav-icon">💬</span>
+                        <span class="nav-label">WhatsApp</span>
+                        <span class="nav-badge nav-badge-info hidden" id="nav-badge-unread">0</span>
+                    </button>
+                    <button type="button" class="nav-item" data-view="groups" id="nav-groups">
+                        <span class="nav-icon">👥</span>
+                        <span class="nav-label">Grupos</span>
+                        <span class="nav-badge nav-badge-muted hidden" id="nav-badge-groups">0</span>
+                    </button>
+                    <button type="button" class="nav-item" data-view="settings" id="nav-settings">
+                        <span class="nav-icon">⚙️</span>
+                        <span class="nav-label">Configuración</span>
+                    </button>
+                </div>
+
+                <!-- Estado de conexión y perfil permanente -->
+                <div class="nav-footer">
+                    <div class="nav-connection-card">
+                        <div class="user-profile">
+                            <div class="avatar-placeholder">
+                                <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
+                                    <path d="M12 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/>
+                                </svg>
+                            </div>
+                            <div class="user-info">
+                                <span class="user-title" id="user-display-name">WhatsApp</span>
+                                <div class="status-indicator-badge" id="status-badge">
+                                    <span class="status-dot status-disconnected" id="status-dot"></span>
+                                    <span class="status-text" id="status-text">Desconectado</span>
+                                </div>
                             </div>
                         </div>
-                    </div>
 
-                    <div class="header-actions">
-                        <button id="btn-connect" class="btn-primary" title="Conectar WhatsApp">
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>
-                            </svg>
-                            <span>Conectar</span>
-                        </button>
-                        <button id="btn-disconnect" class="btn-icon hidden" title="Cerrar sesión">
-                            <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/>
-                            </svg>
-                        </button>
-                    </div>
-                </header>
-
-                <!-- Buscador de Chats -->
-                <div class="search-box">
-                    <div class="search-wrapper">
-                        <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
-                        </svg>
-                        <input type="text" id="search-input" placeholder="Buscar un chat o conversación...">
-                    </div>
-                </div>
-
-                <!-- Lista de Conversaciones -->
-                <div class="chat-list-container" id="chat-list">
-                    <div class="empty-state-list">
-                        <p>No hay conexión activa.</p>
-                        <p class="sub-tip">Haz clic en "Conectar" para escanear el código QR.</p>
-                    </div>
-                </div>
-            </aside>
-
-            <!-- PANEL DERECHO: MENSAJES -->
-            <main class="chat-panel">
-                <!-- Vista inicial sin chat seleccionado -->
-                <div class="panel-placeholder" id="placeholder-view">
-                    <div class="placeholder-content">
-                        <div class="placeholder-icon">
-                            <svg width="80" height="80" viewBox="0 0 24 24" fill="none" stroke="#25D366" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
-                                <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
-                            </svg>
-                        </div>
-                        <h2>WhatsApp Web</h2>
-                        <p class="placeholder-desc">Módulo experimental para visualización y sincronización de conversaciones en tiempo real.</p>
-                        <div class="encryption-tag">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>
-                            </svg>
-                            <span>Los mensajes se obtienen directamente de tu cuenta de WhatsApp</span>
+                        <div class="nav-connection-actions">
+                            <button id="btn-connect" class="btn-primary btn-full" title="Conectar WhatsApp">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                                    <path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>
+                                </svg>
+                                <span>Conectar</span>
+                            </button>
+                            <button id="btn-disconnect" class="btn-disconnect-pill hidden" title="Cerrar sesión de WhatsApp">
+                                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                                    <path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/>
+                                </svg>
+                                <span>Cerrar sesión</span>
+                            </button>
                         </div>
                     </div>
                 </div>
+            </nav>
 
-                <!-- Vista de Conversación Activa -->
-                <div class="active-conversation hidden" id="conversation-view">
-                    <!-- Cabecera de la conversación activa -->
-                    <header class="conversation-header">
-                        <div class="conversation-info">
-                            <div class="avatar-contact" id="chat-header-avatar">💬</div>
-                            <div class="contact-details">
-                                <h3 id="chat-header-name">Nombre de Contacto</h3>
-                                <span class="contact-status" id="chat-header-status">WhatsApp</span>
-                            </div>
+            <!-- ÁREA PRINCIPAL DE CONTENIDO -->
+            <div class="main-workspace">
+
+                <!-- VISTA 1: DASHBOARD OPERATIVO (PREDETERMINADA) -->
+                <section id="view-dashboard" class="workspace-view">
+                    <header class="view-header">
+                        <div class="view-header-info">
+                            <h1>Dashboard Operativo</h1>
+                            <p>Seguimiento ejecutivo de grupos de trabajo, resúmenes por IA y detección de bloqueos.</p>
                         </div>
-                        <div class="conversation-actions">
-                            <button id="btn-generate-summary" class="btn-summary" title="Generar resumen de la conversación">
-                                <span class="btn-icon-ai">✨</span>
-                                <span>Generar resumen</span>
+                        <div class="view-header-actions">
+                            <span class="provider-pill" id="dashboard-provider-badge">IA: MockSummaryProvider</span>
+                            <button type="button" class="btn-primary hidden" id="btn-analyze-all-dashboard" title="Analizar o actualizar todos los grupos visibles">
+                                <span>↻ Analizar grupos</span>
                             </button>
                         </div>
                     </header>
 
-                    <!-- Contenedor de mensajes con scroll -->
-                    <div class="messages-viewport" id="messages-container">
-                        <div class="messages-loading" id="messages-loading">Cargando mensajes...</div>
+                    <!-- Estado cuando no hay cuenta vinculada -->
+                    <div id="dashboard-auth-banner" class="dashboard-empty-hero">
+                        <div class="hero-card">
+                            <div class="hero-icon">📊</div>
+                            <h2>Conecta tu cuenta de WhatsApp para iniciar el monitoreo</h2>
+                            <p>Vincula tu sesión mediante código QR para detectar automáticamente tus grupos de trabajo y generar resúmenes operativos con IA.</p>
+                            <button type="button" class="btn-primary btn-lg" id="btn-dashboard-connect">
+                                <span>Conectar WhatsApp con QR</span>
+                            </button>
+                        </div>
                     </div>
 
-                    <!-- Barra para enviar mensajes -->
-                    <footer class="conversation-footer">
-                        <form id="message-form" class="message-form">
-                            <button id="btn-attach" class="attach-button" type="button" title="Adjuntar archivo" aria-label="Adjuntar archivo">📎</button>
-                            <input id="media-input" type="file" hidden>
-                            <input id="message-input" type="text" placeholder="Escribe un mensaje" autocomplete="off" aria-label="Escribe un mensaje">
-                            <button class="btn-primary" type="submit">Enviar</button>
-                        </form>
-                        <span id="attachment-name" class="attachment-name"></span>
-                        <p id="send-error" class="send-error" role="alert" aria-live="polite"></p>
-                    </footer>
-                </div>
-            </main>
+                    <!-- KPIs operativos -->
+                    <div id="dashboard-kpis" class="kpi-strip hidden">
+                        <div class="kpi-card">
+                            <span class="kpi-label">Grupos monitoreados</span>
+                            <strong class="kpi-value" id="kpi-total-groups">0</strong>
+                        </div>
+                        <div class="kpi-card">
+                            <span class="kpi-label">Analizados con IA</span>
+                            <strong class="kpi-value kpi-success" id="kpi-analyzed-groups">0</strong>
+                        </div>
+                        <div class="kpi-card">
+                            <span class="kpi-label">Con Stoppers activos</span>
+                            <strong class="kpi-value kpi-danger" id="kpi-stopper-groups">0</strong>
+                        </div>
+                        <div class="kpi-card">
+                            <span class="kpi-label">Pendientes / Con cambios</span>
+                            <strong class="kpi-value kpi-warning" id="kpi-pending-groups">0</strong>
+                        </div>
+                    </div>
+
+                    <!-- Barra de filtros y búsqueda -->
+                    <div id="dashboard-toolbar" class="dashboard-toolbar hidden">
+                        <div class="search-wrapper dashboard-search-wrapper">
+                            <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                                <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
+                            </svg>
+                            <input type="text" id="dashboard-search" placeholder="Filtrar por grupo, tema, pendiente o stopper...">
+                        </div>
+                        <div class="filter-pills" id="dashboard-filters">
+                            <button type="button" class="filter-pill active" data-filter="all">Todos</button>
+                            <button type="button" class="filter-pill" data-filter="stoppers">Con Stoppers</button>
+                            <button type="button" class="filter-pill" data-filter="active">Con actividad</button>
+                            <button type="button" class="filter-pill" data-filter="pending">Pendientes</button>
+                        </div>
+                    </div>
+
+                    <!-- Cuadrícula de tarjetas de grupos -->
+                    <div id="dashboard-groups-grid" class="dashboard-grid hidden"></div>
+                </section>
+
+                <!-- VISTA 2: WHATSAPP (MANTIENE COMPORTAMIENTO ACTUAL) -->
+                <section id="view-whatsapp" class="workspace-view whatsapp-layout hidden">
+                    <!-- PANEL LATERAL IZQUIERDO: CONVERSACIONES -->
+                    <aside class="sidebar">
+                        <header class="sidebar-header">
+                            <div class="whatsapp-sidebar-title">
+                                <span>💬 Conversaciones</span>
+                            </div>
+                        </header>
+
+                        <!-- Buscador de Chats -->
+                        <div class="search-box">
+                            <div class="search-wrapper">
+                                <svg class="search-icon" width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                                    <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
+                                </svg>
+                                <input type="text" id="search-input" placeholder="Buscar un chat o conversación...">
+                            </div>
+                        </div>
+
+                        <!-- Lista de Conversaciones -->
+                        <div class="chat-list-container" id="chat-list">
+                            <div class="empty-state-list">
+                                <p>No hay conexión activa.</p>
+                                <p class="sub-tip">Haz clic en "Conectar" para escanear el código QR.</p>
+                            </div>
+                        </div>
+                    </aside>
+
+                    <!-- PANEL DERECHO: MENSAJES -->
+                    <main class="chat-panel">
+                        <!-- Vista inicial sin chat seleccionado -->
+                        <div class="panel-placeholder" id="placeholder-view">
+                            <div class="placeholder-content">
+                                <div class="placeholder-icon">
+                                    <svg width="80" height="80" viewBox="0 0 24 24" fill="none" stroke="#25D366" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+                                    </svg>
+                                </div>
+                                <h2>WhatsApp Web</h2>
+                                <p class="placeholder-desc">Módulo experimental para visualización y sincronización de conversaciones en tiempo real.</p>
+                                <div class="encryption-tag">
+                                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+                                        <path d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1 1.71 0 3.1 1.39 3.1 3.1v2z"/>
+                                    </svg>
+                                    <span>Los mensajes se obtienen directamente de tu cuenta de WhatsApp</span>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Vista de Conversación Activa -->
+                        <div class="active-conversation hidden" id="conversation-view">
+                            <!-- Cabecera de la conversación activa -->
+                            <header class="conversation-header">
+                                <div class="conversation-info">
+                                    <div class="avatar-contact" id="chat-header-avatar">💬</div>
+                                    <div class="contact-details">
+                                        <h3 id="chat-header-name">Nombre de Contacto</h3>
+                                        <span class="contact-status" id="chat-header-status">WhatsApp</span>
+                                    </div>
+                                </div>
+                                <div class="conversation-actions">
+                                    <button id="btn-generate-summary" class="btn-summary" title="Generar resumen de la conversación">
+                                        <span class="btn-icon-ai">✨</span>
+                                        <span>Generar resumen</span>
+                                    </button>
+                                </div>
+                            </header>
+
+                            <!-- Contenedor de mensajes con scroll -->
+                            <div class="messages-viewport" id="messages-container">
+                                <div class="messages-loading" id="messages-loading">Cargando mensajes...</div>
+                            </div>
+
+                            <!-- Barra para enviar mensajes -->
+                            <footer class="conversation-footer">
+                                <form id="message-form" class="message-form">
+                                    <button id="btn-attach" class="attach-button" type="button" title="Adjuntar archivo" aria-label="Adjuntar archivo">📎</button>
+                                    <input id="media-input" type="file" hidden>
+                                    <input id="message-input" type="text" placeholder="Escribe un mensaje" autocomplete="off" aria-label="Escribe un mensaje">
+                                    <button class="btn-primary" type="submit">Enviar</button>
+                                </form>
+                                <span id="attachment-name" class="attachment-name"></span>
+                                <p id="send-error" class="send-error" role="alert" aria-live="polite"></p>
+                            </footer>
+                        </div>
+                    </main>
+                </section>
+
+                <!-- VISTA 3: DIRECTORIO Y GESTIÓN DE GRUPOS -->
+                <section id="view-groups" class="workspace-view hidden">
+                    <header class="view-header">
+                        <div class="view-header-info">
+                            <h1>Grupos de Trabajo</h1>
+                            <p>Selecciona qué grupos se muestran en el Dashboard Operativo o lanza análisis individuales.</p>
+                        </div>
+                        <div class="view-header-actions">
+                            <button type="button" class="btn-secondary" id="btn-groups-select-all">Monitorear todos</button>
+                        </div>
+                    </header>
+
+                    <div class="dashboard-toolbar">
+                        <div class="search-wrapper dashboard-search-wrapper">
+                            <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+                                <path d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"/>
+                            </svg>
+                            <input type="text" id="groups-search" placeholder="Buscar grupo por nombre...">
+                        </div>
+                    </div>
+
+                    <div id="groups-directory-list" class="groups-directory-list">
+                        <div class="empty-state-list">
+                            <p>Conecta tu cuenta de WhatsApp para listar los grupos detectados.</p>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- VISTA 4: CONFIGURACIÓN -->
+                <section id="view-settings" class="workspace-view hidden">
+                    <header class="view-header">
+                        <div class="view-header-info">
+                            <h1>Configuración</h1>
+                            <p>Administra tu sesión de WhatsApp y los parámetros de análisis del Dashboard.</p>
+                        </div>
+                    </header>
+
+                    <div class="settings-grid">
+                        <div class="settings-card">
+                            <h3>Sesión de WhatsApp</h3>
+                            <p class="settings-desc">Estado actual del cliente vinculado mediante whatsapp-web.js.</p>
+                            <div class="settings-rows">
+                                <div class="settings-row">
+                                    <span>Estado:</span>
+                                    <strong id="settings-connection-status">Desconectado</strong>
+                                </div>
+                                <div class="settings-row">
+                                    <span>Cuenta vinculada:</span>
+                                    <strong id="settings-account-name">-</strong>
+                                </div>
+                                <div class="settings-row">
+                                    <span>Identificador:</span>
+                                    <code id="settings-account-wid">-</code>
+                                </div>
+                            </div>
+                            <div class="settings-actions">
+                                <button type="button" class="btn-primary" id="btn-settings-connect">Conectar con QR</button>
+                                <button type="button" class="btn-secondary hidden" id="btn-settings-disconnect">Cerrar sesión</button>
+                            </div>
+                        </div>
+
+                        <div class="settings-card">
+                            <h3>Análisis e Inteligencia Artificial</h3>
+                            <p class="settings-desc">Comportamiento del Dashboard Operativo al detectar y resumir grupos.</p>
+                            <div class="settings-rows">
+                                <div class="settings-row">
+                                    <span>Proveedor activo:</span>
+                                    <strong id="settings-ai-provider">MockSummaryProvider</strong>
+                                </div>
+                            </div>
+                            <div class="settings-form">
+                                <label class="settings-toggle">
+                                    <input type="checkbox" id="setting-auto-analyze" checked>
+                                    <span>Analizar grupos automáticamente al conectar</span>
+                                </label>
+
+                                <label class="settings-field">
+                                    <span>Mensajes recientes por análisis</span>
+                                    <select id="setting-message-limit">
+                                        <option value="20">Últimos 20 mensajes</option>
+                                        <option value="30">Últimos 30 mensajes</option>
+                                        <option value="50" selected>Últimos 50 mensajes</option>
+                                    </select>
+                                </label>
+
+                                <label class="settings-field">
+                                    <span>Máximo de grupos en análisis automático inicial</span>
+                                    <select id="setting-auto-limit">
+                                        <option value="5">5 grupos más recientes</option>
+                                        <option value="10" selected>10 grupos más recientes</option>
+                                        <option value="20">20 grupos más recientes</option>
+                                        <option value="all">Todos los grupos monitoreados</option>
+                                    </select>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+            </div>
         </div>
     </div>
 
