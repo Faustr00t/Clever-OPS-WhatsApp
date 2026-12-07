@@ -22,7 +22,8 @@ if (!['localhost', '127.0.0.1', '::1'].includes(HOST) && !APP_TOKEN) {
     throw new Error('APP_TOKEN es obligatorio cuando HOST expone la app fuera de localhost');
 }
 const summaryRequests = new Map();
-function allowSummary(key) {
+function allowSummary(ip) {
+    const key = ip.toLowerCase().replace(/^::ffff:/, '');
     const now = Date.now();
     for (const [client, limit] of summaryRequests) if (now - limit.start >= 60000) summaryRequests.delete(client);
     const limit = summaryRequests.get(key);

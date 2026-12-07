@@ -31,6 +31,8 @@ const TECHNICAL_KEYWORD_GROUPS = {
     ]
 };
 
+const MAX_SUMMARY_INPUT_CHARS = 8000;
+
 const MESSAGE_TYPE_PATTERNS = [
     { type: 'Release', pattern: /\b(release|liberaci[oó]n|liberar|beta)\b/i },
     { type: 'Hotfix', pattern: /\b(hotfix)\b/i },
@@ -384,27 +386,75 @@ function extractDates(text) {
  * Analiza una conversación normalizada para extraer señales operativas y técnicas.
  * @param {Array<{sender: string, content: string}>} messages
  */
-function analyzeTechnicalConversation(messages) {
+function selectMessagesWithinBudget(messages, maxChars) {
+    const perMessage = messages.map((message, index) => {
+        const classification = classifyTechnicalContent(message.content);
+        const versions = extractVersions(message.content);
+        const branches = extractBranches(message.content);
+        const dates = extractDates(message.content);
+        const projects = extractProjectsAndSystems(message.content, branches);
+        const keywordCount = Object.values(classification.matchedKeywords).reduce((count, keywords) => count + keywords.length, 0);
+        return {
+            message,
+            index,
+            ...classification,
+            versions,
+            branches,
+            dates,
+            projects,
+            score: classification.messageTypes.length * 3 + keywordCount + (versions.length + branches.length + dates.length + projects.length) * 2
+        };
+    });
+    const candidates = perMessage.flatMap(({ index, score }) => {
+        const selected = score > 0 ? [{ index, score }] : [];
+        if (score > 0) {
+            for (const neighbor of [index - 1, index + 1]) {
+                if (neighbor >= 0 && neighbor < messages.length && perMessage[neighbor].score === 0) {
+                    selected.push({ index: neighbor, score: 1 });
+                }
+            }
+        }
+        return selected;
+    });
+    const uniqueCandidates = new Map(candidates.map(candidate => [candidate.index, candidate]));
+    if (uniqueCandidates.size === 0) {
+        for (let index = 0; index < messages.length; index++) uniqueCandidates.set(index, { index, score: 0 });
+    }
+    const selected = new Map();
+    let selectedJsonChars = 2;
+    for (const { index } of [...uniqueCandidates.values()].sort((a, b) => b.score - a.score || b.index - a.index)) {
+        const message = messages[index];
+        const separatorChars = selected.size ? 1 : 0;
+        const availableChars = maxChars - selectedJsonChars - separatorChars;
+        const messageChars = JSON.stringify(message).length;
+        if (messageChars > availableChars) continue;
+        selected.set(index, message);
+        selectedJsonChars += messageChars + separatorChars;
+    }
+    const selectedMessages = [...selected.entries()].sort(([a], [b]) => a - b).map(([, message]) => message);
+    return selectedMessages;
+}
+
+function analyzeTechnicalConversation(messages, maxChars = null) {
     const cleanedMessages = filterConversationalNoise(messages);
     const combinedText = cleanedMessages.map(m => m.content).join('\n');
-
     const { messageTypes, matchedKeywords } = classifyTechnicalContent(combinedText);
     const versions = extractVersions(combinedText);
     const branches = extractBranches(combinedText);
     const projects = extractProjectsAndSystems(combinedText, branches);
     const dates = extractDates(combinedText);
-
-    const activeParticipants = [...new Set(
-        cleanedMessages.map(m => m.sender).filter(Boolean)
-    )];
-
+    const activeParticipants = [...new Set(cleanedMessages.map(m => m.sender).filter(Boolean))];
     const isTechnical = messageTypes.length > 0 ||
         Object.keys(matchedKeywords).length > 0 ||
         versions.length > 0 ||
         branches.length > 0;
+    const selectedMessages = Number.isFinite(maxChars)
+        ? selectMessagesWithinBudget(cleanedMessages, Math.max(3, Math.floor(maxChars)))
+        : cleanedMessages;
 
     return {
         cleanedMessages,
+        selectedMessages,
         activeParticipants,
         isTechnical,
         messageTypes,
@@ -417,6 +467,7 @@ function analyzeTechnicalConversation(messages) {
 }
 
 module.exports = {
+    MAX_SUMMARY_INPUT_CHARS,
     TECHNICAL_KEYWORD_GROUPS,
     MESSAGE_TYPE_PATTERNS,
     normalizeText,
