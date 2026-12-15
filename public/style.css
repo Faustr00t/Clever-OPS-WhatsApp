@@ -53,7 +53,7 @@ body {
     z-index: 1;
 }
 
-/* Contenedor principal de la aplicación */
+/* Contenedor principal de la aplicaciÃ³n */
 .app-container {
     position: relative;
     z-index: 2;
@@ -126,7 +126,7 @@ body {
     color: var(--wa-text-primary);
 }
 
-/* Indicador de Estado de Conexión */
+/* Indicador de Estado de ConexiÃ³n */
 .status-indicator-badge {
     display: inline-flex;
     align-items: center;
@@ -164,7 +164,7 @@ body {
     100% { transform: scale(0.95); opacity: 0.8; }
 }
 
-/* Botones de acción en cabecera */
+/* Botones de acciÃ³n en cabecera */
 .header-actions {
     display: flex;
     align-items: center;
@@ -401,14 +401,14 @@ body {
     color: var(--wa-text-muted);
 }
 
-/* Vista de Conversación Activa */
+/* Vista de ConversaciÃ³n Activa */
 .active-conversation {
     height: 100%;
     display: flex;
     flex-direction: column;
 }
 
-/* Cabecera de la conversación */
+/* Cabecera de la conversaciÃ³n */
 .conversation-header {
     height: 60px;
     background-color: var(--wa-bg-app);
@@ -538,7 +538,7 @@ body {
     color: #53bdeb;
 }
 
-/* Pie de conversación (modo visualización) */
+/* Pie de conversaciÃ³n (modo visualizaciÃ³n) */
 .conversation-footer {
     min-height: 64px;
     background-color: var(--wa-bg-app);
@@ -615,7 +615,7 @@ body {
 }
 
 /* ================================
-   MODAL DE CÓDIGO QR
+   MODAL DE CÃ“DIGO QR
    ================================ */
 .modal-overlay {
     position: fixed;
@@ -754,7 +754,7 @@ body {
 }
 
 /* ================================
-   BOTÓN Y MODAL DE RESUMEN CON IA
+   BOTÃ“N Y MODAL DE RESUMEN CON IA
    ================================ */
 .conversation-actions {
     display: flex;
@@ -1154,7 +1154,7 @@ body {
 }
 
 /* ==========================================
-   NAVEGACIÓN LATERAL PERMANENTE Y WORKSPACE
+   NAVEGACIÃ“N LATERAL PERMANENTE Y WORKSPACE
    ========================================== */
 .app-nav {
     width: 245px;
@@ -1390,7 +1390,7 @@ body {
     color: var(--wa-text-primary);
 }
 
-/* Cabecera de vistas Dashboard / Grupos / Configuración */
+/* Cabecera de vistas Dashboard / Grupos / ConfiguraciÃ³n */
 .view-header {
     display: flex;
     align-items: flex-start;
@@ -1428,7 +1428,7 @@ body {
     color: #93c5fd;
 }
 
-/* Hero cuando WhatsApp no está conectado */
+/* Hero cuando WhatsApp no estÃ¡ conectado */
 .dashboard-empty-hero {
     flex: 1;
     display: flex;
@@ -1812,7 +1812,7 @@ body {
     flex-wrap: wrap;
 }
 
-/* Vista Configuración */
+/* Vista ConfiguraciÃ³n */
 .settings-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
@@ -2046,4 +2046,133 @@ body {
         bottom: 12px;
         width: auto;
     }
+}
+
+/* =========================================
+   ESTILO DASHBOARD - AZUL ELEGANTE
+   ========================================= */
+
+#view-dashboard .kpi-card,
+#view-dashboard .group-card {
+    background: linear-gradient(145deg, #17243a, #141f32);
+    border-color: #293b56;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+}
+
+#view-dashboard .kpi-card {
+    border-radius: 12px;
+}
+
+#view-dashboard .kpi-value {
+    color: #93c5fd;
+}
+
+#view-dashboard .kpi-value.kpi-success {
+    color: #34d399;
+}
+
+#view-dashboard .kpi-value.kpi-danger {
+    color: #f87171;
+}
+
+#view-dashboard .kpi-value.kpi-warning {
+    color: #fbbf24;
+}
+
+#view-dashboard .group-card {
+    border-radius: 13px;
+}
+
+#view-dashboard .group-card:hover {
+    border-color: #4776ad;
+    box-shadow: 0 7px 20px rgba(37, 99, 235, 0.12);
+    transform: translateY(-2px);
+}
+
+#view-dashboard .group-card-avatar {
+    background-color: #203653;
+    color: #bfdbfe;
+}
+
+#view-dashboard .group-card-meta-row {
+    background-color: #111d30;
+    border: 1px solid #263954;
+}
+
+#view-dashboard .dashboard-search-wrapper,
+#view-dashboard .filter-pill {
+    border-color: #30445f;
+    background-color: #17243a;
+}
+
+#view-dashboard .filter-pill:hover {
+    background-color: #223753;
+    border-color: #4776ad;
+}
+
+#view-dashboard .filter-pill.active {
+    background-color: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+}
+
+/* =========================================
+   REFINAMIENTO VISUAL - DASHBOARD
+   ========================================= */
+
+/* 1. Indicadores KPI */
+#view-dashboard .kpi-card {
+    position: relative;
+    overflow: hidden;
+    padding: 17px 18px;
+    gap: 6px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+#view-dashboard .kpi-card::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 3px;
+    height: 100%;
+    background: #4776ad;
+    opacity: 0.8;
+}
+
+#view-dashboard .kpi-label {
+    font-size: 11px;
+    letter-spacing: 0.5px;
+    text-transform: uppercase;
+}
+
+#view-dashboard .kpi-value {
+    font-size: 27px;
+    letter-spacing: -0.5px;
+}
+
+/* 2. Encabezados */
+#view-dashboard .group-card-header {
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(71, 118, 173, 0.18);
+}
+
+#view-dashboard .group-card-title-wrap {
+    gap: 12px;
+}
+
+/* 3. Interacciones suaves */
+#view-dashboard .group-card,
+#view-dashboard .filter-pill {
+    transition: all 0.2s ease;
+}
+
+#view-dashboard .kpi-card:hover {
+    border-color: #4776ad;
+    box-shadow: 0 6px 18px rgba(37, 99, 235, 0.10);
+    transform: translateY(-2px);
+}
+
+#view-dashboard .filter-pill {
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease;
 }
