@@ -114,8 +114,6 @@ function releaseInstanceLock() {
     ownsInstanceLock = false;
 }
 
-process.once('exit', releaseInstanceLock);
-
 // Servir archivos estáticos del frontend
 app.use(express.static(path.join(__dirname, 'public')));
 app.use((req, res, next) => {
@@ -132,10 +130,40 @@ let connectionState = {
     info: null
 };
 
+const MAX_RECONNECT_ATTEMPTS = 3;
+const RECONNECT_DELAYS_MS = [5000, 15000, 30000];
+const CLIENT_DESTROY_TIMEOUT_MS = 8000;
+const CHAT_REFRESH_DEBOUNCE_MS = 400;
+const CHAT_STALE_MS = 5000;
+const CHAT_TIMEOUT_BACKOFF_MS = 15000;
+const RECOVERABLE_DISCONNECT_REASONS = new Set([
+    'BROWSER_DISCONNECTED',
+    'PAGE_CLOSED',
+    'PAGE_CRASHED',
+    'BROWSER_FRAME_DETACHED',
+    'PROTOCOL_UNRESPONSIVE',
+    'CONFLICT'
+]);
+
 let client = null;
 let closingClient = false;
+let manualDisconnect = false;
+let shuttingDown = false;
+process.once('exit', () => {
+    shuttingDown = true;
+    releaseInstanceLock();
+});
 let chatRefreshTimer = null;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let chatsCache = [];
+let lastChatsFetchAt = 0;
+let chatsRefreshInFlight = null;
+let chatsRefreshQueued = false;
+let chatsBackoffUntil = 0;
 let dashboardBatchRunning = false;
+const monitoredClients = new WeakSet();
+const sessionAuthenticatedClients = new WeakSet();
 const groupMonitor = new GroupMonitorService(summaryService);
 
 function emitDashboardGroups(target = io) {
@@ -147,6 +175,194 @@ function emitDashboardGroups(target = io) {
 
 function isWhatsAppClientReady(whatsappClient = client) {
     return Boolean(whatsappClient && client === whatsappClient && !closingClient && connectionState.status === 'connected');
+}
+
+function clearReconnectTimer() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
+function clearChatTimers() {
+    if (chatRefreshTimer) {
+        clearTimeout(chatRefreshTimer);
+        chatRefreshTimer = null;
+    }
+    chatsRefreshQueued = false;
+}
+
+function resetSessionCaches() {
+    chatsCache = [];
+    lastChatsFetchAt = 0;
+    chatsBackoffUntil = 0;
+}
+
+function isFatalPuppeteerError(err) {
+    const msg = err?.message || '';
+    return (
+        msg.includes('detached Frame') ||
+        msg.includes('Target closed') ||
+        msg.includes('Session closed') ||
+        msg.includes('Execution context was destroyed') ||
+        msg.includes('Browser has been closed') ||
+        msg.includes('Protocol error')
+    );
+}
+
+function isProtocolTimeoutError(err) {
+    const msg = err?.message || '';
+    return err?.name === 'ProtocolError' || msg.includes('Runtime.callFunctionOn timed out') || msg.includes('timed out');
+}
+
+function withTimeout(promise, ms, label) {
+    let timer;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${label} superó ${ms} ms`)), ms);
+        })
+    ]).finally(() => clearTimeout(timer));
+}
+
+function forceKillBrowserProcess(whatsappClient) {
+    try {
+        const proc = whatsappClient?.pupBrowser?.process?.();
+        if (proc && !proc.killed && proc.exitCode === null) {
+            proc.kill('SIGKILL');
+        }
+    } catch (err) {
+        console.warn('No se pudo finalizar el proceso de Chromium:', err.message);
+    }
+}
+
+async function destroyClientSafely(whatsappClient) {
+    if (!whatsappClient) return;
+    closingClient = true;
+    clearReconnectTimer();
+    clearChatTimers();
+
+    try {
+        try {
+            await withTimeout(whatsappClient.destroy(), CLIENT_DESTROY_TIMEOUT_MS, 'destroy');
+        } catch (err) {
+            console.warn('Error al destruir cliente:', err.message);
+            forceKillBrowserProcess(whatsappClient);
+        }
+
+        if (whatsappClient.pupBrowser?.isConnected?.()) {
+            forceKillBrowserProcess(whatsappClient);
+        }
+    } finally {
+        if (client === whatsappClient) client = null;
+        closingClient = false;
+        releaseInstanceLock();
+    }
+}
+
+function scheduleReconnect(reason) {
+    if (manualDisconnect || shuttingDown || reconnectTimer || client || closingClient) return false;
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return false;
+
+    const delayMs = RECONNECT_DELAYS_MS[Math.min(reconnectAttempts, RECONNECT_DELAYS_MS.length - 1)];
+    reconnectAttempts += 1;
+    const attempt = reconnectAttempts;
+
+    connectionState.status = 'disconnected';
+    connectionState.qrCode = null;
+    connectionState.info = null;
+    delete connectionState.error;
+    connectionState.message = `Conexión interrumpida (${reason}). Reintentando en ${Math.round(delayMs / 1000)} s (${attempt}/${MAX_RECONNECT_ATTEMPTS})...`;
+    io.emit('status_change', connectionState);
+
+    console.warn(`[RECONNECT SCHEDULED] motivo=${reason}; intento=${attempt}/${MAX_RECONNECT_ATTEMPTS}; espera=${delayMs}ms`);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (manualDisconnect || shuttingDown || client || closingClient) return;
+        initWhatsAppClient({ isReconnect: true });
+    }, delayMs);
+
+    return true;
+}
+
+async function handleClientDisconnect(whatsappClient, reason, { hadSession = false, errorMessage = null, loggedOut = false } = {}) {
+    if (client !== whatsappClient || closingClient) return;
+
+    const wasAuthenticated = hadSession || sessionAuthenticatedClients.has(whatsappClient);
+    const isLogout = loggedOut || reason === 'LOGOUT';
+
+    if (isLogout) {
+        resetSessionCaches();
+        groupMonitor.clear();
+        emitDashboardGroups(io);
+    }
+
+    await destroyClientSafely(whatsappClient);
+
+    connectionState.status = 'disconnected';
+    connectionState.qrCode = null;
+    connectionState.info = null;
+    delete connectionState.message;
+    delete connectionState.error;
+    delete connectionState.loggedOut;
+
+    if (isLogout) {
+        connectionState.loggedOut = true;
+        connectionState.message = 'Sesión cerrada desde WhatsApp.';
+        io.emit('status_change', connectionState);
+        return;
+    }
+
+    const canRecover = !manualDisconnect && !shuttingDown &&
+        RECOVERABLE_DISCONNECT_REASONS.has(reason) &&
+        (wasAuthenticated || fs.existsSync(authSessionPath));
+
+    if (canRecover && scheduleReconnect(reason)) return;
+
+    if (canRecover && reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+        connectionState.error = 'No se pudo restablecer la sesión automáticamente. Haz clic en Conectar para reintentar.';
+    } else if (errorMessage) {
+        connectionState.error = errorMessage;
+    } else if (reason === 'Max qrcode retries reached') {
+        connectionState.message = 'El código QR expiró. Haz clic en Conectar para generar uno nuevo.';
+    }
+
+    io.emit('status_change', connectionState);
+}
+
+function attachPuppeteerLifecycleHandlers(whatsappClient, initStageRef) {
+    if (monitoredClients.has(whatsappClient)) return;
+    if (!whatsappClient.pupBrowser && !whatsappClient.pupPage) return;
+
+    monitoredClients.add(whatsappClient);
+
+    if (whatsappClient.pupBrowser) {
+        whatsappClient.pupBrowser.once('disconnected', () => {
+            if (client !== whatsappClient || closingClient) return;
+            console.error(`[CHROMIUM DISCONNECTED] etapa=${initStageRef()}`);
+            handleClientDisconnect(whatsappClient, 'BROWSER_DISCONNECTED', {
+                errorMessage: 'El navegador de WhatsApp se cerró inesperadamente.'
+            });
+        });
+    }
+
+    if (whatsappClient.pupPage) {
+        whatsappClient.pupPage.once('close', () => {
+            if (client !== whatsappClient || closingClient) return;
+            console.error(`[PAGE CLOSED] etapa=${initStageRef()}`);
+            handleClientDisconnect(whatsappClient, 'PAGE_CLOSED', {
+                errorMessage: 'La pestaña de WhatsApp Web se cerró inesperadamente.'
+            });
+        });
+
+        whatsappClient.pupPage.on('error', (err) => {
+            if (client !== whatsappClient || closingClient) return;
+            console.error(`[PAGE CRASHED] etapa=${initStageRef()}:`, err);
+            handleClientDisconnect(whatsappClient, 'PAGE_CRASHED', {
+                errorMessage: 'La pestaña de WhatsApp Web falló.'
+            });
+        });
+    }
 }
 
 /**
@@ -251,30 +467,110 @@ function formatChats(rawChats) {
     return formatted.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 }
 
-function scheduleChatListRefresh(whatsappClient) {
-    clearTimeout(chatRefreshTimer);
-    chatRefreshTimer = setTimeout(async () => {
-        if (client !== whatsappClient || connectionState.status !== 'connected') return;
-        try {
-            const formatted = await formatChats(await whatsappClient.getChats());
-            if (client === whatsappClient && connectionState.status === 'connected') {
-                io.emit('chats_list', formatted);
-                groupMonitor.syncGroups(formatted);
-                emitDashboardGroups(io);
-            }
-        } catch (err) {
-            console.error('Error actualizando conversaciones:', err);
+async function refreshChats(whatsappClient, { force = false, broadcast = true, targetSocket = null } = {}) {
+    if (!whatsappClient || client !== whatsappClient || closingClient || connectionState.status !== 'connected') {
+        return null;
+    }
+
+    if (chatsRefreshInFlight) {
+        if (force) chatsRefreshQueued = true;
+        const inFlightResult = await chatsRefreshInFlight;
+        if (targetSocket && Array.isArray(inFlightResult)) {
+            targetSocket.emit('chats_list', inFlightResult);
+            emitDashboardGroups(targetSocket);
         }
-    }, 250);
+        return inFlightResult;
+    }
+
+    if (!force && Date.now() < chatsBackoffUntil) return null;
+
+    const runRefresh = async () => {
+        let chatLoadStage = 'getChats';
+        try {
+            const rawChats = await whatsappClient.getChats();
+            if (client !== whatsappClient || closingClient || connectionState.status !== 'connected') return null;
+            chatLoadStage = 'formatChats';
+            const formatted = formatChats(rawChats);
+            if (client !== whatsappClient || closingClient || connectionState.status !== 'connected') return null;
+
+            chatsCache = formatted;
+            lastChatsFetchAt = Date.now();
+            chatsBackoffUntil = 0;
+            groupMonitor.syncGroups(formatted);
+
+            if (broadcast) {
+                io.emit('chats_list', formatted);
+                emitDashboardGroups(io);
+            } else if (targetSocket) {
+                targetSocket.emit('chats_list', formatted);
+                emitDashboardGroups(targetSocket);
+            }
+            return formatted;
+        } catch (err) {
+            console.error(`[CHATS LOAD ERROR] fase=${chatLoadStage}:`, err);
+            if (client === whatsappClient && !closingClient) {
+                if (isFatalPuppeteerError(err) || !whatsappClient.pupBrowser?.isConnected?.()) {
+                    await handleClientDisconnect(whatsappClient, 'BROWSER_FRAME_DETACHED', {
+                        hadSession: true,
+                        errorMessage: 'Se perdió la conexión con el navegador de WhatsApp.'
+                    });
+                } else if (isProtocolTimeoutError(err)) {
+                    chatsBackoffUntil = Date.now() + CHAT_TIMEOUT_BACKOFF_MS;
+                    try {
+                        await withTimeout(whatsappClient.getState(), 5000, 'health_check');
+                    } catch (healthErr) {
+                        console.error('El navegador de WhatsApp no respondió tras timeout en getChats():', healthErr.message);
+                        if (client === whatsappClient && !closingClient) {
+                            await handleClientDisconnect(whatsappClient, 'PROTOCOL_UNRESPONSIVE', {
+                                hadSession: true,
+                                errorMessage: 'WhatsApp Web dejó de responder y se está recuperando la sesión.'
+                            });
+                        }
+                    }
+                }
+            }
+            return null;
+        } finally {
+            chatsRefreshInFlight = null;
+            if (chatsRefreshQueued && client === whatsappClient && !closingClient && connectionState.status === 'connected') {
+                chatsRefreshQueued = false;
+                scheduleChatListRefresh(whatsappClient);
+            }
+        }
+    };
+
+    chatsRefreshInFlight = runRefresh();
+    return chatsRefreshInFlight;
+}
+
+function scheduleChatListRefresh(whatsappClient) {
+    if (!whatsappClient || client !== whatsappClient || closingClient || connectionState.status !== 'connected') {
+        return;
+    }
+    if (chatsRefreshInFlight) {
+        chatsRefreshQueued = true;
+        return;
+    }
+    clearTimeout(chatRefreshTimer);
+    chatRefreshTimer = setTimeout(() => {
+        chatRefreshTimer = null;
+        refreshChats(whatsappClient, { broadcast: true });
+    }, CHAT_REFRESH_DEBOUNCE_MS);
 }
 
 /**
  * Inicializa el cliente de WhatsApp
  */
-function initWhatsAppClient() {
-    if (client || closingClient) {
+function initWhatsAppClient({ isReconnect = false } = {}) {
+    if (client || closingClient || shuttingDown) {
         console.log('Cliente ya inicializado, en proceso o cerrándose.');
         return;
+    }
+
+    clearReconnectTimer();
+    if (!isReconnect) {
+        reconnectAttempts = 0;
+        manualDisconnect = false;
     }
 
     try {
@@ -301,10 +597,17 @@ function initWhatsAppClient() {
         lastInitLog = Date.now();
         console.log(`[${stage.toUpperCase()}] +${((lastInitLog - initStartedAt) / 1000).toFixed(1)}s`);
     };
-    console.log('[INIT] Iniciando cliente de WhatsApp...');
+    const hadPersistedSession = fs.existsSync(path.join(authSessionPath, 'Default'));
+    console.log(`[INIT] Iniciando cliente de WhatsApp${isReconnect ? ' (reconexión)' : ''}...`);
     connectionState.status = 'connecting';
     connectionState.qrCode = null;
-    delete connectionState.message;
+    delete connectionState.error;
+    delete connectionState.loggedOut;
+    if (isReconnect) {
+        connectionState.message = 'Reconectando sesión de WhatsApp...';
+    } else {
+        delete connectionState.message;
+    }
     io.emit('status_change', connectionState);
 
     const whatsappClient = client = new Client({
@@ -347,11 +650,13 @@ function initWhatsAppClient() {
     });
 
     setInitStage('whatsapp client created');
+    const getInitStage = () => initStage;
     initDiagnostics = setInterval(() => {
         if (client !== whatsappClient || connectionState.status !== 'connecting') {
             clearInterval(initDiagnostics);
             return;
         }
+        attachPuppeteerLifecycleHandlers(whatsappClient, getInitStage);
         const now = Date.now();
         if (now - lastInitLog >= 30000) {
             console.warn(`[INIT WAIT] etapa=${initStage}; ${((now - initStartedAt) / 1000).toFixed(0)}s desde inicio; Chromium=${whatsappClient.pupBrowser?.process()?.pid || 'pendiente'}`);
@@ -404,10 +709,16 @@ function initWhatsAppClient() {
     // Evento: Listo / Conectado
     whatsappClient.on('ready', async () => {
         clearInterval(initDiagnostics);
+        attachPuppeteerLifecycleHandlers(whatsappClient, getInitStage);
+        sessionAuthenticatedClients.add(whatsappClient);
+        reconnectAttempts = 0;
         setInitStage('ready');
         console.log(`[READY] WhatsApp conectado (+${((Date.now() - initStartedAt) / 1000).toFixed(1)}s)`);
         connectionState.status = 'connected';
         connectionState.qrCode = null;
+        delete connectionState.message;
+        delete connectionState.error;
+        delete connectionState.loggedOut;
         connectionState.info = whatsappClient.info ? {
             wid: whatsappClient.info.wid ? whatsappClient.info.wid._serialized : null,
             pushname: whatsappClient.info.pushname || 'Usuario'
@@ -415,76 +726,39 @@ function initWhatsAppClient() {
 
         io.emit('status_change', connectionState);
 
-        // Notificar y cargar conversaciones iniciales
-        const chatsStartedAt = Date.now();
-        let chatLoadStage = 'getChats';
-        console.log(`[CHATS LOAD START] (+${((chatsStartedAt - initStartedAt) / 1000).toFixed(1)}s desde inicio)`);
-        try {
-            const fetchStartedAt = Date.now();
-            const rawChats = await whatsappClient.getChats();
-            const fetchedAt = Date.now();
-            console.log(`[CHATS FETCHED] (+${((fetchedAt - initStartedAt) / 1000).toFixed(1)}s; getChats=${((fetchedAt - fetchStartedAt) / 1000).toFixed(1)}s; cantidad=${rawChats.length})`);
-            chatLoadStage = 'formatChats';
-            const formatted = await formatChats(rawChats);
-            const formattedAt = Date.now();
-            console.log(`[CHATS FORMATTED] (+${((formattedAt - initStartedAt) / 1000).toFixed(1)}s; formatChats=${((formattedAt - fetchedAt) / 1000).toFixed(1)}s; cantidad=${formatted.length})`);
-            io.emit('chats_list', formatted);
-            groupMonitor.syncGroups(formatted);
-            emitDashboardGroups(io);
-            console.log(`[CHATS SENT] (+${((Date.now() - initStartedAt) / 1000).toFixed(1)}s; carga total=${((Date.now() - chatsStartedAt) / 1000).toFixed(1)}s)`);
-        } catch (err) {
-            console.error(`[CHATS LOAD ERROR] fase=${chatLoadStage} (+${((Date.now() - initStartedAt) / 1000).toFixed(1)}s):`, err);
+        // Notificar y recuperar conversaciones iniciales o tras reconexión
+        const formatted = await refreshChats(whatsappClient, { force: true, broadcast: true });
+        if (!formatted) {
+            io.emit('error_message', 'No se pudieron recuperar las conversaciones.');
         }
     });
 
     // Evento: Fallo de autenticación
     whatsappClient.on('auth_failure', async (msg) => {
         if (client !== whatsappClient || closingClient) return;
-        closingClient = true;
         clearInterval(initDiagnostics);
         console.error(`[AUTH FAILURE] etapa=${initStage}:`, msg);
-        connectionState.status = 'disconnected';
-        connectionState.qrCode = null;
-        connectionState.info = null;
-        groupMonitor.clear();
-        emitDashboardGroups(io);
-        io.emit('status_change', { ...connectionState, error: 'Fallo al autenticar' });
         try {
-            await whatsappClient.destroy();
             await fs.promises.rm(authSessionPath, { recursive: true, force: true, maxRetries: 10 });
         } catch (err) {
-            console.error('Error limpiando cliente tras fallo de autenticación:', err);
-        } finally {
-            if (client === whatsappClient) client = null;
-            closingClient = false;
-            releaseInstanceLock();
+            console.error('Error limpiando la sesión local tras fallo de autenticación:', err);
         }
+        await handleClientDisconnect(whatsappClient, 'AUTH_FAILURE', { errorMessage: 'Fallo al autenticar' });
     });
 
     // Evento: Desconectado
     whatsappClient.on('disconnected', async (reason) => {
         if (client !== whatsappClient || closingClient) return;
-        closingClient = true;
         clearInterval(initDiagnostics);
         console.log(`[DISCONNECTED] etapa=${initStage}:`, reason);
-        try {
-            await whatsappClient.destroy();
-            if (reason === 'LOGOUT') {
+        if (reason === 'LOGOUT') {
+            try {
                 await fs.promises.rm(authSessionPath, { recursive: true, force: true, maxRetries: 10 });
-                groupMonitor.clear();
-                emitDashboardGroups(io);
+            } catch (err) {
+                console.error('Error limpiando la sesión local:', err);
             }
-        } catch (err) {
-            console.error('Error cerrando cliente desconectado:', err);
-        } finally {
-            if (client === whatsappClient) client = null;
-            closingClient = false;
-            releaseInstanceLock();
-            connectionState.status = 'disconnected';
-            connectionState.qrCode = null;
-            connectionState.info = null;
-            io.emit('status_change', connectionState);
         }
+        await handleClientDisconnect(whatsappClient, reason, { hadSession: true });
     });
 
     whatsappClient.on('error', (err) => console.error(`[WHATSAPP ERROR] etapa=${initStage}:`, err));
@@ -509,25 +783,24 @@ function initWhatsAppClient() {
     whatsappClient.initialize().then(() => {
         if (whatsappClient.pupBrowser) {
             console.log(`[CHROMIUM STARTED] PID ${whatsappClient.pupBrowser.process()?.pid || 'desconocido'} (+${((Date.now() - initStartedAt) / 1000).toFixed(1)}s)`);
-            whatsappClient.pupBrowser.once('disconnected', () => console.error(`[CHROMIUM DISCONNECTED] etapa=${initStage}`));
         }
+        attachPuppeteerLifecycleHandlers(whatsappClient, getInitStage);
     }).catch(async err => {
-        if (client !== whatsappClient) return;
-        closingClient = true;
+        if (client !== whatsappClient || closingClient) return;
         clearInterval(initDiagnostics);
         console.error(`[INIT ERROR] etapa=${initStage} (+${((Date.now() - initStartedAt) / 1000).toFixed(1)}s):`, err);
+        await destroyClientSafely(whatsappClient);
+
         connectionState.status = 'disconnected';
         connectionState.qrCode = null;
-        io.emit('status_change', { ...connectionState, error: err.message });
-        try {
-            await whatsappClient.destroy();
-        } catch (destroyError) {
-            console.error('Error cerrando el cliente tras fallar la inicialización:', destroyError);
-        } finally {
-            if (client === whatsappClient) client = null;
-            closingClient = false;
-            releaseInstanceLock();
-        }
+        connectionState.info = null;
+        delete connectionState.message;
+        delete connectionState.loggedOut;
+
+        if (!manualDisconnect && !shuttingDown && hadPersistedSession && scheduleReconnect('INIT_ERROR')) return;
+
+        connectionState.error = err.message;
+        io.emit('status_change', connectionState);
     });
 }
 
@@ -539,48 +812,61 @@ io.on('connection', async (socket) => {
     socket.emit('status_change', connectionState);
     socket.emit('dashboard_config', { provider: summaryService.getProviderName() });
 
-    // Si ya está conectado, enviar lista de chats y grupos monitoreados
-    if (client && connectionState.status === 'connected') {
-        try {
-            const rawChats = await client.getChats();
-            const formatted = await formatChats(rawChats);
-            socket.emit('chats_list', formatted);
-            groupMonitor.syncGroups(formatted);
+    // Si ya está conectado, enviar caché al instante y refrescar si está desactualizada
+    if (client && !closingClient && connectionState.status === 'connected') {
+        if (chatsCache.length > 0) {
+            socket.emit('chats_list', chatsCache);
+            if (groupMonitor.getAll().length === 0) {
+                groupMonitor.syncGroups(chatsCache);
+            }
             emitDashboardGroups(socket);
-        } catch (err) {
-            console.error('Error al enviar chats al nuevo socket:', err);
+        }
+        if (chatsCache.length === 0 || Date.now() - lastChatsFetchAt > CHAT_STALE_MS) {
+            refreshChats(client, { force: chatsCache.length === 0, broadcast: false, targetSocket: socket });
         }
     }
 
     // Solicitar iniciar conexión si está desconectado
     socket.on('start_connection', () => {
-        if (connectionState.status === 'disconnected') {
-            initWhatsAppClient();
+        if (connectionState.status === 'disconnected' && !client && !closingClient && !reconnectTimer) {
+            initWhatsAppClient({ isReconnect: false });
         }
     });
 
     // Solicitar refrescar lista de conversaciones
     socket.on('get_chats', async () => {
-        if (!client || connectionState.status !== 'connected') {
-            return socket.emit('chats_list', []);
+        const whatsappClient = client;
+        if (!whatsappClient || closingClient || connectionState.status !== 'connected') {
+            return socket.emit('error_message', 'WhatsApp no está conectado en este momento.');
         }
-        try {
-            const rawChats = await client.getChats();
-            const formatted = await formatChats(rawChats);
-            socket.emit('chats_list', formatted);
-        } catch (err) {
-            console.error('Error obteniendo chats:', err);
+        if (chatsCache.length > 0 && Date.now() - lastChatsFetchAt <= CHAT_STALE_MS) {
+            return socket.emit('chats_list', chatsCache);
+        }
+        const formatted = await refreshChats(whatsappClient, { force: true, broadcast: false, targetSocket: socket });
+        if (!formatted) {
             socket.emit('error_message', 'No se pudieron obtener las conversaciones');
         }
     });
 
     // Solicitar mensajes de una conversación
     socket.on('get_messages', async (chatId) => {
-        if (!client || connectionState.status !== 'connected') {
-            return socket.emit('messages_list', { chatId, messages: [] });
+        const whatsappClient = client;
+        if (!whatsappClient || closingClient || connectionState.status !== 'connected') {
+            return socket.emit('messages_list', {
+                chatId,
+                messages: [],
+                error: 'WhatsApp no está conectado en este momento.'
+            });
         }
         try {
-            const chat = await client.getChatById(chatId);
+            const chat = await whatsappClient.getChatById(chatId);
+            if (!chat) {
+                return socket.emit('messages_list', {
+                    chatId,
+                    messages: [],
+                    error: 'No se encontró la conversación.'
+                });
+            }
             const messages = await chat.fetchMessages({ limit: 51 });
             socket.emit('messages_list', {
                 chatId,
@@ -589,13 +875,29 @@ io.on('connection', async (socket) => {
             });
         } catch (err) {
             console.error(`Error obteniendo mensajes para ${chatId}:`, err);
-            socket.emit('messages_list', { chatId, messages: [] });
+            if (isFatalPuppeteerError(err) && client === whatsappClient && !closingClient) {
+                handleClientDisconnect(whatsappClient, 'BROWSER_FRAME_DETACHED', {
+                    hadSession: true,
+                    errorMessage: 'Se perdió la conexión con el navegador de WhatsApp.'
+                });
+            }
+            socket.emit('messages_list', {
+                chatId,
+                messages: [],
+                error: 'No se pudieron cargar los mensajes en este momento.'
+            });
         }
     });
 
     socket.on('load_older_messages', async ({ chatId, offset } = {}) => {
-        if (!client || connectionState.status !== 'connected') {
-            return socket.emit('older_messages', { chatId, messages: [], hasMore: false });
+        const whatsappClient = client;
+        if (!whatsappClient || closingClient || connectionState.status !== 'connected') {
+            return socket.emit('older_messages', {
+                chatId,
+                messages: [],
+                hasMore: true,
+                error: 'WhatsApp no está conectado en este momento.'
+            });
         }
         if (typeof chatId !== 'string' || !Number.isSafeInteger(offset) || offset < 50) {
             return socket.emit('older_messages', { chatId, messages: [], hasMore: true, error: 'Solicitud de historial no válida' });
@@ -611,6 +913,12 @@ io.on('connection', async (socket) => {
             });
         } catch (err) {
             console.error(`Error obteniendo mensajes anteriores para ${chatId}:`, err);
+            if (isFatalPuppeteerError(err) && client === whatsappClient && !closingClient) {
+                handleClientDisconnect(whatsappClient, 'BROWSER_FRAME_DETACHED', {
+                    hadSession: true,
+                    errorMessage: 'Se perdió la conexión con el navegador de WhatsApp.'
+                });
+            }
             socket.emit('older_messages', { chatId, messages: [], hasMore: true, error: 'No se pudieron cargar los mensajes anteriores' });
         }
     });
@@ -641,8 +949,11 @@ io.on('connection', async (socket) => {
             acknowledge?.({ ok: true });
         } catch (err) {
             console.error('Error enviando mensaje:', err);
-            if (err.message?.includes('detached Frame') && client === whatsappClient && !closingClient) {
-                whatsappClient.emit('disconnected', 'BROWSER_FRAME_DETACHED');
+            if (isFatalPuppeteerError(err) && client === whatsappClient && !closingClient) {
+                handleClientDisconnect(whatsappClient, 'BROWSER_FRAME_DETACHED', {
+                    hadSession: true,
+                    errorMessage: 'Se perdió la conexión con el navegador de WhatsApp.'
+                });
                 acknowledge?.({ ok: false, error: 'WhatsApp Web perdió la conexión durante el envío. Reconéctalo y revisa la conversación antes de volver a intentarlo.' });
                 return;
             }
@@ -670,6 +981,7 @@ io.on('connection', async (socket) => {
     // Generar resumen con la capa de abstracción SummaryService
     socket.on('generate_summary', async (data, acknowledge) => {
         if (!allowSummary(socket.handshake.address)) return acknowledge?.({ ok: false, error: 'Límite de resúmenes alcanzado. Intenta de nuevo en un minuto.' });
+        const whatsappClient = client;
         try {
             let messages = data?.messages;
 
@@ -711,6 +1023,12 @@ io.on('connection', async (socket) => {
             });
         } catch (err) {
             console.error('Error generando resumen:', err);
+            if (isFatalPuppeteerError(err) && client === whatsappClient && !closingClient) {
+                handleClientDisconnect(whatsappClient, 'BROWSER_FRAME_DETACHED', {
+                    hadSession: true,
+                    errorMessage: 'Se perdió la conexión con el navegador de WhatsApp.'
+                });
+            }
             acknowledge?.({
                 ok: false,
                 error: err.message || 'Error al generar el resumen de la conversación'
@@ -720,15 +1038,19 @@ io.on('connection', async (socket) => {
 
     // Obtener listado actual de grupos para el Dashboard Operativo
     socket.on('get_dashboard_groups', async (acknowledge) => {
-        if (!client || closingClient || connectionState.status !== 'connected') {
+        const whatsappClient = client;
+        if (!whatsappClient || closingClient || connectionState.status !== 'connected') {
             emitDashboardGroups(socket);
             return acknowledge?.({ ok: true, groups: [] });
         }
         try {
             if (groupMonitor.getAll().length === 0) {
-                const rawChats = await client.getChats();
-                const formatted = await formatChats(rawChats);
-                groupMonitor.syncGroups(formatted);
+                const formatted = chatsCache.length > 0
+                    ? chatsCache
+                    : await refreshChats(whatsappClient, { force: true, broadcast: false, targetSocket: socket });
+                if (Array.isArray(formatted)) {
+                    groupMonitor.syncGroups(formatted);
+                }
             }
             const groups = groupMonitor.getAll();
             emitDashboardGroups(socket);
@@ -808,33 +1130,34 @@ io.on('connection', async (socket) => {
     // Desconectar sesión manualmente
     socket.on('disconnect_session', async () => {
         const whatsappClient = client;
+        manualDisconnect = true;
+        clearReconnectTimer();
+
         if (whatsappClient) {
             closingClient = true;
             client = null;
             try {
-                await whatsappClient.logout();
+                await withTimeout(whatsappClient.logout(), 5000, 'logout');
             } catch (e) {
                 console.warn('Error al hacer logout:', e.message);
             }
-            try {
-                await whatsappClient.destroy();
-            } catch (e) {
-                console.warn('Error al destruir cliente:', e.message);
-            }
+            await destroyClientSafely(whatsappClient);
             try {
                 await fs.promises.rm(authSessionPath, { recursive: true, force: true, maxRetries: 10 });
             } catch (e) {
                 console.warn('Error al limpiar la sesión local:', e.message);
-            } finally {
-                closingClient = false;
-                releaseInstanceLock();
             }
         }
+
+        resetSessionCaches();
         groupMonitor.clear();
         emitDashboardGroups(io);
         connectionState.status = 'disconnected';
         connectionState.qrCode = null;
         connectionState.info = null;
+        delete connectionState.message;
+        delete connectionState.error;
+        connectionState.loggedOut = true;
         io.emit('status_change', connectionState);
     });
 });
