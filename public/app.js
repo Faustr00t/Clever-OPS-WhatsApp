@@ -20,6 +20,14 @@ let messagesLoadingChatId = null;
 let hasOlderMessages = false;
 let olderMessagesLoading = false;
 let summaryInFlight = false;
+const chatMessagesCache = new Map();
+
+// Resincronización al reconectar Socket.IO (no afecta la reconexión de WhatsApp)
+let sawSocketDisconnect = false;
+let reconnectResyncPendingAt = 0;
+let lastReconnectResyncAt = 0;
+const RECONNECT_RESYNC_THROTTLE_MS = 2000;
+const RECONNECT_RESYNC_MAX_WAIT_MS = 60000;
 
 // Estado del Dashboard Operativo y Grupos
 let dashboardGroups = [];
@@ -130,6 +138,7 @@ const messagesContainer = document.getElementById('messages-container');
 const messageForm = document.getElementById('message-form');
 const messageInput = document.getElementById('message-input');
 const sendError = document.getElementById('send-error');
+const toastContainer = document.getElementById('toast-container');
 const mediaInput = document.getElementById('media-input');
 const btnAttach = document.getElementById('btn-attach');
 const attachmentName = document.getElementById('attachment-name');
@@ -290,6 +299,123 @@ function syncSettingsUI(state) {
 }
 
 /**
+ * Muestra una notificación discreta (toast) en la esquina inferior derecha.
+ * Evita duplicados visibles y limita la cantidad de avisos simultáneos.
+ */
+function showToast(message, type = 'info', duration) {
+    if (!toastContainer) return;
+    const text = String(message || '').trim();
+    if (!text) return;
+
+    const toastType = ['info', 'success', 'error'].includes(type) ? type : 'info';
+    const alreadyVisible = [...toastContainer.querySelectorAll('.toast:not(.toast-hide)')]
+        .some(toast => toast.dataset.message === text && toast.dataset.type === toastType);
+    if (alreadyVisible) return;
+
+    const toast = document.createElement('div');
+    toast.className = `toast toast-${toastType}`;
+    toast.dataset.message = text;
+    toast.dataset.type = toastType;
+    toast.setAttribute('role', toastType === 'error' ? 'alert' : 'status');
+
+    const icon = document.createElement('span');
+    icon.className = 'toast-icon';
+    icon.setAttribute('aria-hidden', 'true');
+    icon.textContent = toastType === 'error' ? 'x' : toastType === 'success' ? 'v' : 'i';
+
+    const messageEl = document.createElement('span');
+    messageEl.className = 'toast-message';
+    messageEl.textContent = text;
+
+    const closeButton = document.createElement('button');
+    closeButton.type = 'button';
+    closeButton.className = 'toast-close';
+    closeButton.setAttribute('aria-label', 'Cerrar notificación');
+    closeButton.textContent = 'x';
+
+    let timeoutId = null;
+    const dismiss = () => {
+        if (timeoutId) clearTimeout(timeoutId);
+        toast.classList.add('toast-hide');
+        toast.addEventListener('animationend', () => toast.remove(), { once: true });
+        setTimeout(() => toast.remove(), 300);
+    };
+    closeButton.addEventListener('click', dismiss);
+
+    toast.append(icon, messageEl, closeButton);
+    toastContainer.appendChild(toast);
+
+    const visibleToasts = toastContainer.querySelectorAll('.toast:not(.toast-hide)');
+    if (visibleToasts.length > 4) visibleToasts[0].remove();
+
+    const defaultDuration = toastType === 'error' ? 6000 : 4000;
+    const ms = typeof duration === 'number' ? duration : defaultDuration;
+    if (ms > 0) timeoutId = setTimeout(dismiss, ms);
+}
+
+/**
+ * Si el socket se reconectó y WhatsApp está conectado, recupera chats y el chat activo.
+ * Evita solicitudes repetidas mediante un estado pendiente y un límite de frecuencia.
+ */
+function attemptReconnectResync() {
+    if (!reconnectResyncPendingAt) return;
+
+    if (Date.now() - reconnectResyncPendingAt > RECONNECT_RESYNC_MAX_WAIT_MS) {
+        reconnectResyncPendingAt = 0;
+        return;
+    }
+
+    if (!socket.connected || currentStatus !== 'connected') return;
+
+    const now = Date.now();
+    const throttled = now - lastReconnectResyncAt < RECONNECT_RESYNC_THROTTLE_MS;
+    reconnectResyncPendingAt = 0;
+
+    // El throttling solo limita chats/dashboard; el chat activo se recupera siempre
+    // con syncActiveChatMessages, que evita solicitudes simultáneas duplicadas.
+    if (!throttled) {
+        lastReconnectResyncAt = now;
+        socket.emit('get_chats');
+        if (dashboardGroups.length === 0) {
+            socket.emit('get_dashboard_groups');
+        }
+    }
+
+    if (activeChatId) {
+        syncActiveChatMessages(true);
+    }
+}
+
+function clearSessionUIState() {
+    chats = [];
+    dashboardGroups = [];
+    chatMessagesCache.clear();
+    activeChatId = null;
+    currentChatMessages = [];
+    messagesLoadingChatId = null;
+    hasOlderMessages = false;
+    olderMessagesLoading = false;
+    autoAnalysisTriggeredForSession = false;
+    dashboardBatchInFlight = false;
+    renderChats();
+    renderDashboard();
+    renderGroupsDirectory();
+    updateNavBadges();
+    conversationView.classList.add('hidden');
+    placeholderView.classList.remove('hidden');
+}
+
+function syncActiveChatMessages(silent = false) {
+    if (!activeChatId || !socket.connected || currentStatus !== 'connected') return;
+    if (messagesLoadingChatId === activeChatId) return;
+    messagesLoadingChatId = activeChatId;
+    if (!silent && currentChatMessages.length === 0) {
+        messagesContainer.innerHTML = '<div class="messages-loading">Cargando mensajes de la conversación...</div>';
+    }
+    socket.emit('get_messages', activeChatId);
+}
+
+/**
  * Actualiza los indicadores visuales de estado de conexión
  */
 function updateConnectionUI(state) {
@@ -346,6 +472,9 @@ function updateConnectionUI(state) {
             autoAnalysisTriggeredForSession = false;
             dashboardGroups = [];
             hideQRModal();
+            if (state.loggedOut) {
+                clearSessionUIState();
+            }
             break;
     }
 
@@ -457,11 +586,11 @@ function renderChats() {
  */
 function selectChat(chat) {
     if (messagesLoadingChatId === chat.id) return;
-    messagesLoadingChatId = chat.id;
-    hasOlderMessages = false;
+    const cached = chatMessagesCache.get(chat.id);
+    hasOlderMessages = Boolean(cached?.hasMore);
     olderMessagesLoading = false;
     activeChatId = chat.id;
-    currentChatMessages = [];
+    currentChatMessages = cached?.messages ? [...cached.messages] : [];
     sendError.textContent = '';
 
     // Actualizar clase activa en la lista
@@ -477,8 +606,20 @@ function selectChat(chat) {
     placeholderView.classList.add('hidden');
     conversationView.classList.remove('hidden');
 
-    // Mostrar loader de mensajes y pedir datos al servidor
-    messagesContainer.innerHTML = '<div class="messages-loading">Cargando mensajes de la conversación...</div>';
+    if (currentChatMessages.length > 0) {
+        renderMessages(currentChatMessages);
+    } else {
+        messagesContainer.innerHTML = '<div class="messages-loading">Cargando mensajes de la conversación...</div>';
+    }
+
+    if (!socket.connected || currentStatus !== 'connected') {
+        if (currentChatMessages.length === 0) {
+            messagesContainer.innerHTML = '<div class="messages-loading">WhatsApp está desconectado. Reconecta para cargar los mensajes.</div>';
+        }
+        return;
+    }
+
+    messagesLoadingChatId = chat.id;
     socket.emit('get_messages', chat.id);
 }
 
@@ -544,7 +685,7 @@ function appendMessageBubble(msg, shouldScroll = true, prepend = false) {
         <div class="message-body">${escapeHTML(msg.body || '')}</div>
         <div class="message-meta">
             <span class="message-time">${formattedTime}</span>
-            ${isOut ? '<span class="message-ticks">✓✓</span>' : ''}
+            ${isOut ? '<span class="message-ticks">vv</span>' : ''}
         </div>
     `;
 
@@ -808,7 +949,7 @@ function renderDashboard() {
                         <strong>⛔ ${stoppers.length} ${stoppers.length === 1 ? 'Stopper detectado' : 'Stoppers detectados'}</strong>
                         <ul>${stoppers.slice(0, 2).map(s => `<li>${escapeHTML(s)}</li>`).join('')}</ul>
                    </div>`
-                : `<div class="group-summary-clear">✓ Sin stoppers bloqueantes</div>`;
+                : `<div class="group-summary-clear">v Sin stoppers bloqueantes</div>`;
 
             summaryHTML = `
                 <div class="group-summary-topic">${escapeHTML(group.summary.topic || 'Sin resumen disponible')}</div>
@@ -922,10 +1063,51 @@ function renderGroupsDirectory() {
    MANEJO DE EVENTOS DE SOCKET.IO
    ===================================== */
 
+socket.on('connect', () => {
+    messagesLoadingChatId = null;
+    olderMessagesLoading = false;
+
+    // En la primera conexión no resincronizamos: el servidor envía el estado
+    // y la caché al abrir el socket. Solo actuamos tras una desconexión real.
+    if (sawSocketDisconnect) {
+        sawSocketDisconnect = false;
+        reconnectResyncPendingAt = Date.now();
+        showToast('Conexión con el servidor restablecida.', 'success');
+    }
+});
+
+socket.on('disconnect', () => {
+    messagesLoadingChatId = null;
+    olderMessagesLoading = false;
+    sawSocketDisconnect = true;
+});
+
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !socket.connected || currentStatus !== 'connected') return;
+    if (chats.length === 0) {
+        socket.emit('get_chats');
+    }
+    if (dashboardGroups.length === 0) {
+        socket.emit('get_dashboard_groups');
+    }
+    if (activeChatId) {
+        syncActiveChatMessages(true);
+    }
+});
+
 // Cambio de estado de la conexión
 socket.on('status_change', (state) => {
     console.log('Cambio de estado:', state);
     updateConnectionUI(state);
+    attemptReconnectResync();
+});
+
+// Errores enviados por el servidor: mostrarlos al usuario.
+socket.on('error_message', (message) => {
+    const text = typeof message === 'string' && message.trim()
+        ? message.trim()
+        : 'Ocurrió un error inesperado.';
+    showToast(text, 'error');
 });
 
 socket.on('dashboard_config', (config) => {
@@ -972,10 +1154,29 @@ socket.on('chats_list', (newChats) => {
 // Lista de mensajes de la conversación activa
 socket.on('messages_list', (data) => {
     if (data.chatId === messagesLoadingChatId) messagesLoadingChatId = null;
+    if (data.error) {
+        if (data.chatId === activeChatId && currentChatMessages.length === 0) {
+            const errorEl = document.createElement('div');
+            errorEl.className = 'messages-loading';
+            errorEl.textContent = data.error;
+            messagesContainer.replaceChildren(errorEl);
+        } else if (data.chatId === activeChatId) {
+            sendError.textContent = data.error;
+        }
+        return;
+    }
+
+    const loadedMessages = data.messages || [];
+    const loadedHasMore = Boolean(data.hasMore);
+    chatMessagesCache.set(data.chatId, {
+        messages: [...loadedMessages],
+        hasMore: loadedHasMore
+    });
+
     if (data.chatId === activeChatId) {
-        currentChatMessages = data.messages || [];
-        hasOlderMessages = Boolean(data.hasMore);
-        renderMessages(data.messages);
+        currentChatMessages = loadedMessages;
+        hasOlderMessages = loadedHasMore;
+        renderMessages(loadedMessages);
     }
 });
 
@@ -995,6 +1196,10 @@ socket.on('older_messages', (data) => {
     const olderMessages = (data.messages || []).filter(message => !knownIds.has(message.id));
     currentChatMessages = [...olderMessages, ...currentChatMessages];
     hasOlderMessages = Boolean(data.hasMore);
+    chatMessagesCache.set(activeChatId, {
+        messages: [...currentChatMessages],
+        hasMore: hasOlderMessages
+    });
     olderMessages.slice().reverse().forEach(message => appendMessageBubble(message, false, true));
     updateOlderMessagesButton();
     messagesContainer.scrollTop = oldScrollTop + messagesContainer.scrollHeight - oldHeight;
@@ -1004,10 +1209,36 @@ socket.on('older_messages', (data) => {
 socket.on('new_message', (msg) => {
     console.log('Nuevo mensaje recibido:', msg);
 
+    const targetChatId = msg.chatId || (msg.fromMe ? msg.to : msg.from);
+    if (targetChatId && chatMessagesCache.has(targetChatId)) {
+        const cached = chatMessagesCache.get(targetChatId);
+        if (!cached.messages.some(message => message.id === msg.id)) {
+            cached.messages.push(msg);
+        }
+    }
+
+    if (targetChatId && chats.length > 0) {
+        const chatIndex = chats.findIndex(c => c.id === targetChatId);
+        if (chatIndex !== -1) {
+            chats[chatIndex] = {
+                ...chats[chatIndex],
+                lastMessage: msg.body || (msg.hasMedia ? '[Multimedia]' : ''),
+                timestamp: msg.timestamp || Date.now()
+            };
+            chats.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+            renderChats();
+            updateNavBadges();
+        }
+    }
+
     // Si el mensaje pertenece a la conversación abierta actualmente
     if (activeChatId && (msg.chatId === activeChatId || msg.from === activeChatId || msg.to === activeChatId)) {
         if (!currentChatMessages.some(message => message.id === msg.id)) {
             currentChatMessages.push(msg);
+            chatMessagesCache.set(activeChatId, {
+                messages: [...currentChatMessages],
+                hasMore: hasOlderMessages
+            });
             appendMessageBubble(msg, true);
         }
     }
@@ -1110,16 +1341,7 @@ function triggerStartConnection() {
 function triggerDisconnectSession() {
     if (confirm('¿Deseas cerrar la sesión de WhatsApp actual?')) {
         socket.emit('disconnect_session');
-        chats = [];
-        dashboardGroups = [];
-        activeChatId = null;
-        autoAnalysisTriggeredForSession = false;
-        renderChats();
-        renderDashboard();
-        renderGroupsDirectory();
-        updateNavBadges();
-        conversationView.classList.add('hidden');
-        placeholderView.classList.remove('hidden');
+        clearSessionUIState();
     }
 }
 
